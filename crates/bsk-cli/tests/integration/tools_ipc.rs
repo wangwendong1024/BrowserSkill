@@ -211,6 +211,7 @@ async fn tab_list_round_trips_through_ipc_queue_and_ws() {
                     window_id: Some(100),
                     active: Some(true),
                     scope: Some(TabScope::User),
+                    borrow_confirmed: None,
                 }],
             })
             .unwrap(),

@@ -26,6 +26,7 @@ export interface BorrowCancelMessage {
 export interface BorrowResponseMessage {
   type: "borrow-response";
   allowed: boolean;
+  trusted?: boolean;
   timedOut?: boolean;
 }
 
@@ -100,6 +101,8 @@ export interface RequestBorrowConfirmationOptions {
   deps?: RequestBorrowConfirmationDeps;
   timeoutMs?: number;
   autoAllow?: { get(): boolean; subscribe(listener: () => void): () => void };
+  /** Called only when the extension UI records an affirmative decision. */
+  onUserApproved?: () => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -469,7 +472,7 @@ export async function requestBorrowConfirmation(
       });
     };
 
-    const settle = (allowed: boolean | RpcError) => {
+    const settle = (allowed: boolean | RpcError, fromUser = false) => {
       if (settled) return;
       settled = true;
       if (timeout) clearTimeout(timeout);
@@ -477,6 +480,7 @@ export async function requestBorrowConfirmation(
       unsubscribe?.();
       dismissPendingOverlay();
       cleanupNotification();
+      if (allowed === true && fromUser) options.onUserApproved?.();
       resolve(
         allowed === true
           ? true
@@ -551,7 +555,7 @@ export async function requestBorrowConfirmation(
         windowId: notificationAnchor.windowId,
         tabId: notificationAnchor.tabId,
       });
-      pendingBorrowDecisions.set(notificationId, settle);
+      pendingBorrowDecisions.set(notificationId, (allowed) => settle(allowed, true));
       notificationsApi
         .create(notificationId, {
           type: "basic",
@@ -640,6 +644,7 @@ export async function requestBorrowConfirmation(
                     "confirmation_ui_unavailable",
                     "Invalid borrow confirmation response",
                   ),
+            candidateResponse?.trusted === true,
           );
         })
         .catch((err) => {

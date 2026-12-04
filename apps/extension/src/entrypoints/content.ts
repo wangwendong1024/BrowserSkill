@@ -442,10 +442,15 @@ export default defineContentScript({
       if (message.type === "borrow-request") {
         recoverVideoOverlay();
         let responded = false;
-        const respond = (allowed: boolean, timedOut = false) => {
+        const respond = (allowed: boolean, timedOut = false, trusted = false) => {
           if (responded) return;
           responded = true;
-          sendResponse({ type: "borrow-response", allowed, ...(timedOut ? { timedOut } : {}) });
+          sendResponse({
+            type: "borrow-response",
+            allowed,
+            ...(trusted ? { trusted } : {}),
+            ...(timedOut ? { timedOut } : {}),
+          });
           overlays.removeBorrowRequest(message.requestId);
           renderAll();
         };
@@ -455,7 +460,7 @@ export default defineContentScript({
           isActiveTab: message.isActiveTab,
           tabTitle: message.tabTitle,
           timeoutMs: message.timeoutMs,
-          onAllow: () => respond(true),
+          onAllow: (trusted) => respond(true, false, trusted),
           onDeny: (timedOut) => respond(false, timedOut),
         });
         renderAll();

@@ -148,6 +148,77 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("user-confirmed remote terminal input", () => {
+  it.each([
+    "created",
+    "observed",
+    "automatic",
+    "confirmed",
+  ] as const)("only a confirmed borrower can dispatch guarded native input, got %s", async (ownership) => {
+    const f = await fixture();
+    f.session.remote = true;
+    if (ownership !== "created") f.session.agentCreatedTabs.delete(7);
+    if (ownership === "observed") f.session.observedTabs = new Set([7]);
+    if (ownership === "automatic" || ownership === "confirmed") {
+      f.session.borrowedTabs.set(7, {
+        tabId: 7,
+        originalWindowId: 200,
+        originalIndex: 0,
+        userConfirmed: ownership === "confirmed",
+      });
+    }
+    const invoke = vi.fn(async (runner: CdpRunner) => {
+      await runner.send(7, "Input.dispatchKeyEvent", { type: "rawKeyDown", key: "h" });
+      return { tab_id: 7, key: "h" };
+    });
+    const result = await f.run(
+      { ref: "e1", key: "h", require_borrowed_focus: true },
+      "tool.press",
+      invoke,
+    );
+    if (ownership === "confirmed") {
+      expect(result).toMatchObject({ tab_id: 7, key: "h" });
+      expect(f.send).toHaveBeenCalledWith(
+        7,
+        "Input.dispatchKeyEvent",
+        expect.objectContaining({ type: "rawKeyDown" }),
+      );
+    } else {
+      expect(result).toHaveProperty("code");
+      expect(invoke).not.toHaveBeenCalled();
+      expect(f.send).not.toHaveBeenCalled();
+    }
+  });
+
+  it("rechecks confirmation before a separate native character event", async () => {
+    const f = await fixture();
+    f.session.remote = true;
+    f.session.agentCreatedTabs.delete(7);
+    f.session.borrowedTabs.set(7, {
+      tabId: 7,
+      originalWindowId: 200,
+      originalIndex: 0,
+      userConfirmed: true,
+    });
+    const result = await f.run(
+      { ref: "e1", key: "h", require_borrowed_focus: true },
+      "tool.press",
+      async (runner) => {
+        await runner.send(7, "Input.dispatchKeyEvent", { type: "rawKeyDown", key: "h" });
+        f.session.borrowedTabs.delete(7);
+        await runner.send(7, "Input.dispatchKeyEvent", { type: "char", key: "h", text: "h" });
+        return { tab_id: 7, key: "h" };
+      },
+    );
+    expect(result).toHaveProperty("code");
+    expect(f.send.mock.calls).not.toContainEqual([
+      7,
+      "Input.dispatchKeyEvent",
+      expect.objectContaining({ type: "char" }),
+    ]);
+  });
+});
+
 describe("action cancellation diagnostics", () => {
   it("reports a precondition cancellation before any page effect", async () => {
     const f = await fixture();

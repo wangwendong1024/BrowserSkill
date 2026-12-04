@@ -355,7 +355,7 @@ Stop the daemon in its owning host or supervisor, update with `bsk update --yes 
 | Connect a server-side agent | [Remote browser connections](docs/remote-extension-connection.md) |
 | Run in a sandbox | [Sandboxed agents](docs/sandboxed-agents.md) |
 | Review recorded task metadata | [Operation audit](docs/operation-audit.md) |
-| Run and review read-only diagnostics on an authorized Web SSH tab | [Web SSH bastion workflow (Chinese)](docs/webssh-bastion.zh-CN.md) |
+| Run and review read-only diagnostics on an authorized local or paired remote Web SSH tab | [Web SSH bastion workflow (Chinese)](docs/webssh-bastion.zh-CN.md) |
 | Integrate with DeepSeek Harness | [DSH plugin](packages/dsh-plugin-browserskill/README.md) |
 | Connect over MCP | [MCP server](docs/mcp.md) |
 | Understand the implementation | [Architecture](docs/architecture.md) · [Protocol](crates/bsk-protocol/README.md) |

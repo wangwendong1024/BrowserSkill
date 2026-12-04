@@ -10,6 +10,13 @@
             "null"
           ]
         },
+        "borrow_confirmed": {
+          "description": "True only for a committed borrow that the browser user explicitly\napproved for this session and tab.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "scope": {
           "anyOf": [
             {

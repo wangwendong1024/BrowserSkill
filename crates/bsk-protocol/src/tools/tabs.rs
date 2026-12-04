@@ -40,6 +40,10 @@ pub struct TabInfo {
     /// on an individual tab entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<TabScope>,
+    /// True only for a committed borrow that the browser user explicitly
+    /// approved for this session and tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub borrow_confirmed: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -209,9 +213,11 @@ mod tests {
             window_id: Some(2),
             active: Some(true),
             scope: None,
+            borrow_confirmed: None,
         };
         let v = serde_json::to_value(&info).unwrap();
         assert!(v.get("scope").is_none());
+        assert!(v.get("borrow_confirmed").is_none());
         let round: TabInfo = serde_json::from_value(v).unwrap();
         assert_eq!(round, info);
     }
@@ -225,9 +231,11 @@ mod tests {
             window_id: None,
             active: None,
             scope: Some(TabScope::Agent),
+            borrow_confirmed: Some(true),
         };
         let v = serde_json::to_value(&info).unwrap();
         assert_eq!(v["scope"], "agent");
+        assert_eq!(v["borrow_confirmed"], true);
         // Round-trip from upstream JSON (no `title` / `url` keys).
         let from_json: TabInfo = serde_json::from_value(json!({
             "tab_id": 1,
@@ -235,6 +243,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(from_json.scope, Some(TabScope::User));
+        assert_eq!(from_json.borrow_confirmed, None);
     }
 
     #[test]

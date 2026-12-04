@@ -118,8 +118,10 @@ describe("requestBorrowConfirmation", () => {
     );
     let settled = false;
     const unsubscribe = vi.fn();
+    const onUserApproved = vi.fn();
     const pending = requestBorrowConfirmation(42, {
       deps: { tabs, windows, notifications },
+      onUserApproved,
       autoAllow: {
         get: () => !preferences.get().confirmTabBorrow,
         subscribe: () => unsubscribe,
@@ -132,11 +134,12 @@ describe("requestBorrowConfirmation", () => {
     expect(settled).toBe(false);
     expect(notifications.create).toHaveBeenCalledOnce();
     expect(windows.update).toHaveBeenCalledWith(10, { focused: true });
-    respond({ type: "borrow-response", allowed });
+    respond({ type: "borrow-response", allowed, trusted: true });
     if (allowed) expect(await pending).toBe(true);
     else
       expect(await pending).toMatchObject({ code: "cancelled", data: { reason: "user_denied" } });
     expect(unsubscribe).toHaveBeenCalledOnce();
+    expect(onUserApproved).toHaveBeenCalledTimes(allowed ? 1 : 0);
   });
 
   it("reports unavailable UI immediately when neither content nor notifications can show confirmation", async () => {
@@ -165,8 +168,10 @@ describe("requestBorrowConfirmation", () => {
   });
 
   it("auto-allows without querying windows, focusing, notifying or messaging", async () => {
+    const onUserApproved = vi.fn();
     const pending = requestBorrowConfirmation(42, {
       deps: { tabs, windows, notifications },
+      onUserApproved,
       autoAllow: { get: () => true, subscribe: vi.fn() },
     });
     expect(await pending).toBe(true);
@@ -174,6 +179,7 @@ describe("requestBorrowConfirmation", () => {
     expect(tabs.sendMessage).not.toHaveBeenCalled();
     expect(windows.getLastFocused).not.toHaveBeenCalled();
     expect(notifications.create).not.toHaveBeenCalled();
+    expect(onUserApproved).not.toHaveBeenCalled();
   });
 
   it("finishes and dismisses the visible prompt when the saved policy disables confirmation", async () => {
@@ -182,8 +188,10 @@ describe("requestBorrowConfirmation", () => {
     let autoAllow = false;
     let changed!: () => void;
     const unsubscribe = vi.fn();
+    const onUserApproved = vi.fn();
     const pending = requestBorrowConfirmation(42, {
       deps: { tabs, windows, notifications },
+      onUserApproved,
       autoAllow: {
         get: () => autoAllow,
         subscribe: (listener) => {
@@ -202,6 +210,20 @@ describe("requestBorrowConfirmation", () => {
       expect.objectContaining({ type: "borrow-cancel" }),
     );
     expect(notifications.clear).toHaveBeenCalled();
+    expect(onUserApproved).not.toHaveBeenCalled();
+  });
+
+  it("does not certify an untrusted affirmative overlay response", async () => {
+    windows.getLastFocused.mockResolvedValue(userWindowWithActiveTab({ windowId: 10, tabId: 42 }));
+    tabs.sendMessage.mockResolvedValueOnce({ type: "borrow-response", allowed: true });
+    const onUserApproved = vi.fn();
+    const pending = requestBorrowConfirmation(42, {
+      deps: { tabs, windows, notifications },
+      onUserApproved,
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await pending).toBe(true);
+    expect(onUserApproved).not.toHaveBeenCalled();
   });
 
   it("a notification Allow dismisses a successfully displayed page prompt too", async () => {
@@ -216,10 +238,15 @@ describe("requestBorrowConfirmation", () => {
         removeListener: vi.fn(),
       } as never,
     });
-    const pending = requestBorrowConfirmation(42, { deps: { tabs, windows, notifications } });
+    const onUserApproved = vi.fn();
+    const pending = requestBorrowConfirmation(42, {
+      deps: { tabs, windows, notifications },
+      onUserApproved,
+    });
     await vi.advanceTimersByTimeAsync(1);
     onButton(notifications.create.mock.calls[0][0], 0);
     expect(await pending).toBe(true);
+    expect(onUserApproved).toHaveBeenCalledOnce();
     expect(tabs.sendMessage).toHaveBeenCalledWith(
       42,
       expect.objectContaining({ type: "borrow-cancel" }),

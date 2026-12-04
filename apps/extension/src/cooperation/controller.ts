@@ -1979,17 +1979,17 @@ export class CooperationController implements ControlAuthority {
     if (isRpcError(target)) return target;
     req.params = { ...params, tab_id: target.tabId };
     const borrowedPress = req.method === "tool.press" && params.require_borrowed_focus === true;
+    const hasConfirmedBorrow = () => session.borrowedTabs.get(target.tabId)?.userConfirmed === true;
     if (
       borrowedPress &&
       (!targetPolicy ||
         !params.context_id ||
         (!params.ref && !params.selector) ||
-        !session.borrowedTabs.has(target.tabId) ||
-        session.remote ||
+        !hasConfirmedBorrow() ||
         session.incognito)
     ) {
       return failure(
-        "Borrowed terminal input requires a local borrowed tab and a targeted context",
+        "Borrowed terminal input requires a user-confirmed borrowed tab and a targeted context",
       );
     }
     if (!isAgentControlledTab(session, target.tabId)) {
@@ -2831,8 +2831,8 @@ export class CooperationController implements ControlAuthority {
             // keydown handler can move focus in between, including in a
             // microtask. Keep the character bound to the same verified node.
             if (borrowedPress && (input?.type === "keydown" || input?.type === "keypress")) {
-              if (!session.borrowedTabs.has(target.tabId)) {
-                throw new Error("The terminal tab is no longer borrowed");
+              if (!hasConfirmedBorrow()) {
+                throw new Error("The terminal tab no longer has a confirmed borrow");
               }
               await verifyDecision(true);
             } else if (!nativeInputStarted) {
@@ -2863,6 +2863,9 @@ export class CooperationController implements ControlAuthority {
           },
           dispatch: (startsInput, method, stepParams) => {
             assert(!startsInput && boundObjectCompletion(undefined, method, stepParams));
+            if (borrowedPress && startsInput && !hasConfirmedBorrow()) {
+              throw new Error("The terminal tab no longer has a confirmed borrow");
+            }
             // Temporary focus emulation wakes a hidden/occluded tab and is restored
             // in finally; it is not an irreversible page mutation on its own.
             if (method !== "Emulation.setFocusEmulationEnabled") sent = true;

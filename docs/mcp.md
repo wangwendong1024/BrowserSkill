@@ -112,9 +112,14 @@ existing approval process governs commands outside the allowlist.
 
 `execute` takes the resulting `check_id`, `session`, `tab_id`,
 `expected_origin`, `expected_prompt`, and `expected_hostname`. It requires
-an explicitly borrowed tab and a target-policy session. The operator confirms
-the borrow in Chrome and supplies the HTTPS page origin, exact idle prompt, and
-hostname. Isolated tests may use an HTTP origin on `127.0.0.1`. BrowserSkill uses the
+an explicitly confirmed borrow and a target-policy session on either local
+Chrome or a paired Chrome extension connected over WSS. The operator confirms
+the borrow in Chrome, and the tab list for the session must show
+`borrow_confirmed: true`. Automatic or implicit borrow does not establish that
+confirmation. The extension rechecks the committed confirmation and native
+focus before keyboard input. The operator supplies the HTTPS bastion page origin,
+exact idle prompt, and hostname. Isolated tests may use an HTTP origin on
+`127.0.0.1`. BrowserSkill uses the
 focused input of one supported xterm in the main document, checks its visible
 command echo before pressing Enter once, and reports the outcome from new
 terminal observations. `execute` returns `browser_evidence` and the
@@ -123,9 +128,17 @@ bounded output only after observing the matching command echo and a fresh
 prompt. A restored prompt alone establishes completion. `hostname` uses the
 actual output to check the operator-supplied hostname.
 
+For a paired [remote extension](remote-extension-connection.md), run
+`bsk mcp` on the control host with the updated daemon, and select the paired
+browser instance when starting a session. The WSS connection carries browser
+traffic, while MCP uses local daemon IPC on the control host. The
+`expected_origin` still identifies the bastion page in Chrome. The
+[Web SSH audit](operation-audit.md#web-ssh-检查记录) is stored on the control host.
+
 An execution receipt is single-use. When `audited` is false, the execution's
 final audit record could not be confirmed. Inspect the terminal and the
 audit report before any new check if the reply is incomplete or ambiguous.
+A reconnected browser needs a new session and an explicitly confirmed borrow.
 
 ~~The operator executes each allowed command through the authorized bastion
 tab.~~ The manual workflow remains available for other terminal layouts.

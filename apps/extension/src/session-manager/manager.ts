@@ -54,6 +54,8 @@ export interface BorrowedTab {
   tabId: number;
   originalWindowId: number;
   originalIndex: number;
+  /** Live approval by the extension UI, scoped to this borrowed tab ID. */
+  userConfirmed?: boolean;
   /** Left-hand neighbor tab ID in the original window at borrow time. */
   leftNeighborTabId?: number;
   /** Right-hand neighbor tab ID in the original window at borrow time. */
@@ -339,7 +341,7 @@ export class SessionManager {
       }
       const borrowed = ctx.borrowedTabs.get(removedTabId);
       if (borrowed) {
-        ctx.borrowedTabs.set(addedTabId, { ...borrowed, tabId: addedTabId });
+        ctx.borrowedTabs.set(addedTabId, { ...borrowed, tabId: addedTabId, userConfirmed: false });
         ctx.borrowedTabs.delete(removedTabId);
         controlled = true;
       }

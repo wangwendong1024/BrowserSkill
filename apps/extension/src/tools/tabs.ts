@@ -226,11 +226,12 @@ export interface BorrowConfirmationContext {
  * Hook that asks the user to approve a `tool.tab_borrow`. Production
  * wiring uses the current browser preference and `requestBorrowConfirmation`.
  *
- * Returning `false` causes `tab_borrow` to reply with `cancelled`.
+ * Returning `false` cancels the borrow. Only `user_confirmed` records an
+ * affirmative extension UI decision.
  */
 export type BorrowConfirmationApprover = (
   ctx: BorrowConfirmationContext,
-) => Promise<boolean | RpcError>;
+) => Promise<boolean | "user_confirmed" | RpcError>;
 
 // ---------------------------------------------------------------------------
 // Handlers
@@ -296,6 +297,9 @@ export async function handleTabList(
       window_id: winId >= 0 ? winId : undefined,
       active: t.active,
       scope: tabScope,
+      ...(tabScope === "agent" && ctx.borrowedTabs.get(t.id)?.userConfirmed
+        ? { borrow_confirmed: true }
+        : {}),
     });
   }
   return { tabs };
@@ -795,6 +799,7 @@ interface ExecuteBorrowCoreParams {
 interface ExecuteBorrowCoreOk {
   originalWindowId: number;
   originalIndex: number;
+  userConfirmed?: boolean;
   leftNeighborTabId?: number;
   rightNeighborTabId?: number;
   leftNeighborTabIds?: number[];
@@ -1012,8 +1017,8 @@ async function validateBorrowTarget(
 }
 
 /**
- * Request user approval for a tab borrow. Returns `null` on success,
- * an `RpcError` when denied, errored, or aborted.
+ * Request approval for a borrow. True denotes an affirmative UI decision;
+ * false denotes a permitted automatic borrow. A denial or error fails the borrow.
  */
 async function requestBorrowApproval(
   approveBorrow: BorrowConfirmationApprover,
@@ -1021,9 +1026,10 @@ async function requestBorrowApproval(
   tabId: number,
   signal?: AbortSignal,
   timeoutMs?: number,
-): Promise<RpcError | null> {
-  if (signal?.aborted) return aborted(signal, "tab_borrow");
-  let approved: boolean | RpcError;
+): Promise<boolean | RpcError> {
+  const cancelled = aborted(signal, "tab_borrow");
+  if (cancelled) return cancelled;
+  let approved: Awaited<ReturnType<BorrowConfirmationApprover>>;
   try {
     approved = await approveBorrow({
       sessionId: ctx.sessionId,
@@ -1044,7 +1050,7 @@ async function requestBorrowApproval(
   if (aborted(signal, "tab_borrow")) {
     return { code: "cancelled", message: "tab_borrow aborted" };
   }
-  return null;
+  return approved === "user_confirmed";
 }
 
 /**
@@ -1119,14 +1125,14 @@ async function executeBorrowCore(
   const tab = await validateBorrowTarget(p.tabsApi, p.manager, p.ctx, p.tabId);
   if (isRpcError(tab)) return tab;
 
-  const approvalErr = await requestBorrowApproval(
+  const userConfirmed = await requestBorrowApproval(
     p.approveBorrow,
     p.ctx,
     p.tabId,
     p.signal,
     p.confirmationTimeoutMs,
   );
-  if (approvalErr) return approvalErr;
+  if (isRpcError(userConfirmed)) return userConfirmed;
   const currentTab = await validateBorrowTarget(p.tabsApi, p.manager, p.ctx, p.tabId);
   if (isRpcError(currentTab)) return currentTab;
   if (p.manager.get(p.ctx.sessionId) !== p.ctx || aborted(p.signal, "tab_borrow")) {
@@ -1178,7 +1184,7 @@ async function executeBorrowCore(
     return moveErr;
   }
 
-  return snapshot;
+  return { ...snapshot, ...(userConfirmed ? { userConfirmed: true } : {}) };
 }
 
 export async function handleTabBorrow(

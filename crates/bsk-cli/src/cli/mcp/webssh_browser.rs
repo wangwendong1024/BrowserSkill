@@ -128,15 +128,22 @@ impl Terminal<'_> {
                 )
                 .await?,
         )?;
-        if !tabs.tabs.iter().any(|tab| {
-            tab.tab_id == self.args.tab_id
-                && tab.scope == Some(TabScope::Agent)
-                && tab.active == Some(true)
-                && tab
-                    .url
-                    .as_deref()
-                    .is_some_and(|url| self.matches_origin(url))
-        }) {
+        let tab = tabs
+            .tabs
+            .iter()
+            .find(|tab| tab.tab_id == self.args.tab_id && tab.scope == Some(TabScope::Agent))
+            .ok_or_else(|| invalid("the selected tab must belong to the authorized session"))?;
+        if tab.borrow_confirmed != Some(true) {
+            return Err(invalid(
+                "borrow this tab again and approve the request in the updated browser extension",
+            ));
+        }
+        if tab.active != Some(true)
+            || !tab
+                .url
+                .as_deref()
+                .is_some_and(|url| self.matches_origin(url))
+        {
             return Err(invalid(
                 "the authorized bastion tab must be active at the expected origin",
             ));

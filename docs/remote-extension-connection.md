@@ -202,6 +202,22 @@ Pair only with a server you trust to operate your browser. A paired server can c
 
 Remote content reads, screenshots, recording and page operations require a tab explicitly created or borrowed by the task. Listing tab titles and URLs remains available to select a tab to borrow. A user tab moved or opened inside an Agent Window does not by itself become authorized. Borrowing uses the existing browser-controlled confirmation preference; remote request flags cannot change that preference. After a borrowed tab is returned, remote content access ends. Returning a tab during remote recording cancels that recording before releasing the tab.
 
+Guarded [Web SSH diagnostics](webssh-bastion.zh-CN.md#控制内网设备上的-chrome)
+reuse that authenticated connection. Run the updated CLI, MCP and daemon on
+the control host, pair the updated Chrome extension, and start the task on the
+browser instance assigned to that device. The operator enables borrow
+confirmation and approves the selected bastion tab in Chrome. The session tab
+list shows `borrow_confirmed: true` for an affirmatively confirmed borrow.
+Web SSH requires this confirmation and verified terminal focus before native
+input. Automatic borrows, observed popups, restored entries and replacement
+tabs require a fresh confirmed borrow for this workflow. Pairing grants device
+access. The bastion separately governs its login and server permissions.
+
+The paired WSS endpoint continues to serve the extension, and the MCP process
+uses local IPC on the control host. Web SSH audit metadata lives in the control
+host's `BSK_HOME`. After a disconnect, verify the terminal and audit before
+starting another check on a newly authorized session.
+
 A page may open targets through `target="_blank"`, `window.open`, or a login flow. An opener relationship and window membership alone do not authorize them. During a short observation window armed immediately before native click/key dispatch, a main-frame navigation-target event from a currently controlled source may grant control of a new tab already in the same Agent Window. Nested same-window targets follow the same source checks. These observed tabs are kept separate from explicitly agent-created tabs: session stop releases their control and preserves them and their window. If the final tab query fails, known observed tabs still require preserving the window. An explicit `tab_close` remains a separate destructive tool action.
 
 Cross-window popups are never automatically moved or claimed. They use the ordinary `tab_borrow` flow. Late or unattributed targets also retain that flow; an unowned target already inside the Agent Window must first be moved to a regular browser window before borrowing. Tabs explicitly created by `tab_create` remain agent-owned and are closed on stop. A tab already controlled by any session cannot acquire a second borrow claim.
@@ -227,6 +243,11 @@ BSK_TEST_CHROME=/absolute/path/to/chrome-for-testing \
 ```
 
 The remote server integration tests cover credential exchange, rotation retries, stable device routing, replacement connections, revocation, connection capacity, file-lock contention and native TLS. Unit tests additionally cover rate-limit saturation, unavailable extension storage, local recovery, renewal retry frequency and popup authorization states. TLS fixtures contain a test-only private key and must never be used for deployment.
+
+For Web SSH, use a paired test Chrome profile, test WSS service and simulated
+terminal to verify successful confirmed input, refusal of unconfirmed borrows
+and state after disconnect. Validate the actual network path, browser
+certificate trust and customer bastion separately on authorized devices.
 
 ### Popup observation lifetime
 

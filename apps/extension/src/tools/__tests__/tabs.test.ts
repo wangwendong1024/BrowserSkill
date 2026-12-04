@@ -913,6 +913,37 @@ describe("handleTabBorrow", () => {
     expect(spies.update).toHaveBeenCalledWith(7, { active: true });
   });
 
+  it.each([
+    true,
+    "user_confirmed",
+  ] as const)("exposes remote borrow provenance only for user_confirmed, got %s", async (approval) => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]), remote: () => true });
+    await sm.start("aa11");
+    const state: FakeTabState = {
+      tabs: new Map([[7, { id: 7, windowId: 200, index: 4 } as chrome.tabs.Tab]]),
+      nextTabId: 50,
+      windowsClosed: new Set(),
+    };
+    const { api } = makeTabMutationApi(state);
+    const params = { session_id: "aa11", tab_id: 7 };
+    expect(
+      await handleTabBorrow(sm, params, { tabs: api, approveBorrow: async () => approval }),
+    ).toMatchObject({ tab_id: 7 });
+
+    const list = await handleTabList(
+      sm,
+      { session_id: "aa11", scope: "agent" },
+      fakeChromeTabsApi([...state.tabs.values()]),
+    );
+    if ("code" in list) throw new Error(`unexpected error: ${JSON.stringify(list)}`);
+    expect(list.tabs).toHaveLength(1);
+    if (approval === "user_confirmed") {
+      expect(list.tabs[0]).toMatchObject({ tab_id: 7, borrow_confirmed: true });
+    } else {
+      expect(list.tabs[0]).not.toHaveProperty("borrow_confirmed");
+    }
+  });
+
   it("refuses to borrow a tab already inside the Agent Window", async () => {
     const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
     await sm.start("aa11");

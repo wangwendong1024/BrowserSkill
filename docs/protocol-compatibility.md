@@ -39,10 +39,16 @@ extension and wait for reconnection. Each connected browser profile is checked i
 The Agent Skill (`crates/bsk-cli/skill/`) supplies workflow instructions rather than runtime
 capability; reload the skill or start a new conversation after updating `bsk`.
 
-Web SSH execution requires both the updated daemon and extension. Its keypresses
-set `tool.press.require_borrowed_focus` to request verified focus on a local
-borrowed tab. Older peers reject the additional field before keyboard input.
-Ordinary keypresses omit the field and retain their existing wire contract.
+Web SSH execution requires the updated MCP, daemon and extension.
+~~Its keypresses set `tool.press.require_borrowed_focus` to request verified
+focus on a local borrowed tab.~~ Guarded keypresses apply to explicitly confirmed
+borrowed tabs in local Chrome and paired remote Chrome. The optional
+`TabInfo.borrow_confirmed` response field identifies affirmative confirmation on
+the current borrow. If this field is absent or false, Web SSH preflight refuses
+the check. The extension revalidates the committed confirmation when handling
+`tool.press.require_borrowed_focus`, including before native keydown and
+character dispatch. Ordinary keypresses omit the field and retain their
+existing wire contract.
 
 ## Where maintainers change the contract
 

@@ -1,6 +1,6 @@
 import { useTranslation } from "@browser-skill/i18n/react";
 import { RiCloseLine } from "@remixicon/react";
-import { type TransitionEvent, useEffect, useRef, useState } from "react";
+import { type MouseEvent, type TransitionEvent, useEffect, useRef, useState } from "react";
 import logoUrl from "../../assets/logo.png";
 
 export interface BorrowRequestData {
@@ -8,7 +8,7 @@ export interface BorrowRequestData {
   isActiveTab: boolean;
   tabTitle: string;
   timeoutMs: number;
-  onAllow: () => void;
+  onAllow: (trusted: boolean) => void;
   onDeny: (timedOut?: boolean) => void;
 }
 
@@ -75,16 +75,12 @@ function BorrowRequestItem({ request, isModal }: { request: BorrowRequestData; i
   onAllowRef.current = request.onAllow;
   onDenyRef.current = request.onDeny;
 
-  function triggerAllow() {
+  function handleAllow(event: MouseEvent<HTMLButtonElement>) {
     if (settledRef.current) return;
     settledRef.current = true;
     setAwaitingAutoDeny(false);
     setExiting(true);
-    onAllowRef.current();
-  }
-
-  function handleAllow() {
-    triggerAllow();
+    onAllowRef.current(event.nativeEvent.isTrusted);
   }
 
   function handleDeny(timedOut = false) {
@@ -222,7 +218,7 @@ function ActionButtons({
   gapClass = "gap-2.5",
 }: {
   onDeny: () => void;
-  onAllow: () => void;
+  onAllow: (event: MouseEvent<HTMLButtonElement>) => void;
   gapClass?: string;
 }) {
   const { t } = useTranslation("extension");

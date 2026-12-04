@@ -633,8 +633,12 @@ export default defineBackground(() => {
     },
     approveBorrow: async (ctx) => {
       await interactionPreferences.readyOrFallback();
-      return requestBorrowConfirmation(ctx.tabId, {
+      let userConfirmed = false;
+      const approval = await requestBorrowConfirmation(ctx.tabId, {
         timeoutMs: ctx.timeoutMs,
+        onUserApproved: () => {
+          userConfirmed = true;
+        },
         autoAllow: {
           get: () => !interactionPreferences.get().confirmTabBorrow,
           subscribe: (listener) => interactionPreferences.subscribe(listener),
@@ -650,6 +654,7 @@ export default defineBackground(() => {
           notificationCopy: makeBorrowNotificationCopy(),
         },
       });
+      return approval === true && userConfirmed ? "user_confirmed" : approval;
     },
     helpNotificationCopy: () => ({
       title: i18n.t("helpRequest.notificationTitle", { ns: "extension" }),

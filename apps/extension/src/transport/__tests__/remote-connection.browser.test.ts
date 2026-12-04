@@ -1,13 +1,49 @@
 // @vitest-environment node
 // Run with BSK_TEST_CHROME and optional BSK_TEST_CLI. Owns every process/profile.
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { createHash, X509Certificate } from "node:crypto";
 import { type EventEmitter, once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
+
+const runExecFile = promisify(execFile);
+const terminalPage = (prompt: string) => `<!doctype html><html lang="en"><meta charset="utf-8">
+  <title>Remote fixture</title><button type="button">Remote action</button>
+  <section class="xterm" data-submits="0">
+    <div class="xterm-rows"><div>${prompt}</div></div>
+    <textarea class="xterm-helper-textarea" aria-label="Remote terminal" rows="1"></textarea>
+  </section>
+  <script>
+    const terminal = document.querySelector('.xterm');
+    const rows = terminal.querySelector('.xterm-rows');
+    const input = terminal.querySelector('textarea');
+    const prompt = ${JSON.stringify(prompt)};
+    input.addEventListener('input', () => {
+      rows.lastElementChild.textContent = input.value ? prompt + ' ' + input.value : prompt;
+    });
+    input.addEventListener('keydown', async (event) => {
+      if (!event.isTrusted || event.key !== 'Enter' || event.isComposing || event.repeat) return;
+      event.preventDefault();
+      terminal.dataset.submits = String(Number(terminal.dataset.submits) + 1);
+      const command = input.value;
+      input.value = '';
+      const output = document.createElement('div');
+      if (command === 'hostname') {
+        const reply = await fetch('/hostname', { method: 'POST' });
+        output.textContent = reply.ok ? await reply.text() : 'hostname failed';
+      } else {
+        output.textContent = 'unexpected command';
+      }
+      const nextPrompt = document.createElement('div');
+      nextPrompt.textContent = prompt;
+      rows.append(output, nextPrompt);
+    });
+  </script>`;
 
 type Send = <T = Record<string, unknown>>(
   method: string,
@@ -28,11 +64,33 @@ async function poll<T>(read: () => Promise<T | false | undefined>, timeout = 20_
   throw new Error("Remote browser condition timed out");
 }
 describe.skipIf(!process.env.BSK_TEST_CHROME)("standalone remote browser", () => {
-  it("pairs, preserves windows, restricts tabs and cleans up on revocation", async () => {
+  it("pairs over WSS, guards Web SSH input, preserves windows and revokes access", async () => {
+    const hostname = (await runExecFile("hostname", [])).stdout.trim();
+    expect(hostname).toMatch(/^[a-z0-9][a-z0-9._-]*$/i);
+    const prompt = `ops@${hostname}:~$`;
+    const tls = path.resolve("../../crates/bsk-cli/tests/fixtures/remote-tls");
+    const certPath = path.join(tls, "cert.pem");
+    const publicKey = new X509Certificate(await readFile(certPath)).publicKey;
+    const certificatePin = createHash("sha256")
+      .update(publicKey.export({ type: "spki", format: "der" }))
+      .digest("base64");
     const directory = await mkdtemp(path.join(tmpdir(), "bsk-remote-browser-"));
-    const page = createServer((_req, res) => {
-      res.setHeader("content-type", "text/html");
-      res.end("<!doctype html><title>Remote fixture</title><button>Remote action</button>");
+    let hostnameCalls = 0;
+    const page = createServer((req, res) => {
+      if (req.method === "POST" && req.url === "/hostname") {
+        hostnameCalls += 1;
+        res.setHeader("content-type", "text/plain; charset=utf-8");
+        void runExecFile("hostname", []).then(
+          ({ stdout }) => res.end(stdout.trim()),
+          () => {
+            res.statusCode = 500;
+            res.end();
+          },
+        );
+        return;
+      }
+      res.setHeader("content-type", "text/html; charset=utf-8");
+      res.end(terminalPage(prompt));
     });
     await new Promise<void>((r) => page.listen(0, "127.0.0.1", r));
     const pageUrl = `http://127.0.0.1:${(page.address() as { port: number }).port}/`;
@@ -89,10 +147,16 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("standalone remote browser", () =>
         "start",
         "--mode",
         "server",
+        "--listen",
+        "127.0.0.1",
         "--port",
         String(port),
         "--public-url",
-        `ws://127.0.0.1:${port}/extension`,
+        `wss://127.0.0.1:${port}/extension`,
+        "--tls-cert",
+        certPath,
+        "--tls-key",
+        path.join(tls, "key.pem"),
       ],
       { env, stdio: "ignore" },
     );
@@ -125,6 +189,7 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("standalone remote browser", () =>
           });
         });
       const pairing = await command(["daemon", "pair"]);
+      expect(new URL(pairing).protocol).toBe("wss:");
       const { attachPairingBackground } = await import(
         new URL("../../../../../evals/browser/local-pairing.mjs", import.meta.url).href
       );
@@ -134,13 +199,25 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("standalone remote browser", () =>
           import.meta.url,
         ).href
       );
+      const { createMcpRegressionClient } = await import(
+        new URL(
+          "../../../../../evals/browser/cases/regression/cooperation/mcp-client.mjs",
+          import.meta.url,
+        ).href
+      );
       const extensionPath = path.resolve("dist/chrome-mv3");
+      const chromePath = process.env.BSK_TEST_CHROME ?? "";
       await withChrome(
         {
           executable: process.env.BSK_TEST_CHROME,
           deviceScale: 1,
           zoom: 1,
           extensionPath,
+          extensionViaCdp:
+            process.env.BSK_TEST_LOAD_CDP === "1" ||
+            (chromePath.includes("Google Chrome") && !chromePath.includes("Chrome for Testing")),
+          // Only this isolated test browser accepts the checked-in TLS fixture's public key.
+          extraArgs: [`--ignore-certificate-errors-spki-list=${certificatePin}`],
         },
         async (send: Send) => {
           const { sessionId: workerSessionId, origin } = await attachPairingBackground(
@@ -161,15 +238,16 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("standalone remote browser", () =>
             targetId: popup.targetId,
             flatten: true,
           });
-          const evaluate = async <T>(expression: string): Promise<T> => {
+          const evaluate = async <T>(expression: string, target = sessionId): Promise<T> => {
             const value = await send<{ result: { value: T }; exceptionDetails?: object }>(
               "Runtime.evaluate",
               { expression, awaitPromise: true, returnByValue: true },
-              sessionId,
+              target,
             );
             if (value.exceptionDetails) throw new Error(JSON.stringify(value.exceptionDetails));
             return value.result.value;
           };
+          const workerEval = <T>(expression: string) => evaluate<T>(expression, workerSessionId);
           await poll(() => evaluate<boolean>("!!globalThis.chrome?.storage?.local"));
           const reply = await evaluate<{ error?: string }>(
             `chrome.runtime.sendMessage({kind:'bsk-remote-authorization',pairing:${JSON.stringify(pairing)}})`,
@@ -187,11 +265,12 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("standalone remote browser", () =>
           const grant = await evaluate<{ deviceId: string; token: string }>(readGrant);
           expect(grant.deviceId).toMatch(/^[a-f0-9]{32}$/);
           expect(JSON.stringify(preferences)).not.toContain(grant.token);
-          const user = await evaluate<{ id: number; tabs: { id: number }[] }>(
-            `chrome.windows.create({url:${JSON.stringify(pageUrl)},focused:false})`,
+          const userUrl = `${pageUrl}?owner=webssh`;
+          const user = await workerEval<{ id: number; tabs: { id: number }[] }>(
+            `chrome.windows.create({url:${JSON.stringify(userUrl)},focused:false})`,
           );
           const userTab = user.tabs[0].id;
-          await evaluate(
+          await workerEval(
             `chrome.tabs.create({windowId:${user.id},url:"about:blank",active:false})`,
           );
           const started = await rpc("session.start", { focused: false });
@@ -209,40 +288,189 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("standalone remote browser", () =>
               code: "unsupported",
             });
           // Change the browser user's preference; remote request flags cannot set it.
-          await evaluate(
-            "chrome.storage.local.set({bsk_interaction_preferences:{confirmTabBorrow:false,requestHelpEnabled:true}})",
-          );
-          await poll(
-            async () =>
-              (await rpc("system.status")).sessions?.find(
-                (s: { session_id: string }) => s.session_id === session,
-              )?.interaction?.borrow_confirmation === "never",
-          );
+          const setBorrowConfirmation = (confirmTabBorrow: boolean) =>
+            workerEval(
+              `chrome.storage.local.set({bsk_interaction_preferences:{confirmTabBorrow:${confirmTabBorrow},requestHelpEnabled:true}})`,
+            );
+          const waitForBorrowConfirmation = (sessionId: string, preference: "always" | "never") =>
+            poll(
+              async () =>
+                (await rpc("system.status")).sessions?.find(
+                  (s: { session_id: string }) => s.session_id === sessionId,
+                )?.interaction?.borrow_confirmation === preference,
+            );
+          await setBorrowConfirmation(false);
+          await waitForBorrowConfirmation(session, "never");
           await rpc("tool.tab_borrow", { session_id: session, tab_id: userTab });
-          expect(await evaluate<number>(`chrome.tabs.get(${userTab}).then(t=>t.windowId)`)).toBe(
+          expect(await workerEval<number>(`chrome.tabs.get(${userTab}).then(t=>t.windowId)`)).toBe(
             started.agent_window_id,
           );
           expect(
             JSON.stringify(await rpc("tool.snapshot", { session_id: session, tab_id: userTab })),
           ).toContain("Remote action");
           await rpc("tool.tab_return", { session_id: session, tab_id: userTab });
-          expect(await evaluate<number>(`chrome.tabs.get(${userTab}).then(t=>t.windowId)`)).toBe(
+          expect(await workerEval<number>(`chrome.tabs.get(${userTab}).then(t=>t.windowId)`)).toBe(
             user.id,
           );
           await expect(
             rpc("tool.snapshot", { session_id: session, tab_id: userTab }),
           ).rejects.toMatchObject({ code: "permission_denied" });
+
+          const mcp = await createMcpRegressionClient(cli, { ...env, BSK_WEBSSH: "1" });
+          let webSshSession: string | undefined;
+          try {
+            const webSshStart = await mcp.run("bsk_session", { action: "start" });
+            const sessionId = webSshStart.session_id;
+            expect(sessionId).toEqual(expect.any(String));
+            webSshSession = sessionId;
+            expect(webSshStart.interaction.borrow_confirmation).toBe("never");
+            const target = { session: sessionId, tab_id: userTab };
+            const listedTab = async () =>
+              (
+                await mcp.run("bsk_tabs", { action: "list", session: sessionId, scope: "agent" })
+              ).tabs.find((tab: { tab_id: number }) => tab.tab_id === userTab);
+            const unconfirmedBorrow = await mcp.run("bsk_tabs", { action: "borrow", ...target });
+            expect(unconfirmedBorrow.tab_id).toBe(userTab);
+            const initiallyListed = await listedTab();
+            expect(initiallyListed?.tab_id).toBe(userTab);
+            expect(initiallyListed?.borrow_confirmed).not.toBe(true);
+            await workerEval(`chrome.tabs.update(${userTab}, {active:true})`);
+
+            const targetLabel = "remote-terminal-fixture";
+            const check = await mcp.run("bsk_webssh", {
+              action: "validate",
+              command: "hostname",
+              target_label: targetLabel,
+            });
+            expect(check).toMatchObject({ allowed: true, check_id: expect.any(String) });
+            const execute = {
+              action: "execute",
+              check_id: check.check_id,
+              expected_origin: new URL(pageUrl).origin,
+              expected_prompt: prompt,
+              expected_hostname: hostname,
+              ...target,
+            };
+            const report = () =>
+              mcp.run("bsk_webssh", { action: "report", target_label: targetLabel });
+            const terminalState = () =>
+              workerEval(`chrome.scripting.executeScript({
+                target: {tabId: ${userTab}},
+                func: () => ({
+                  submissions: document.querySelector('.xterm').dataset.submits,
+                  rows: Array.from(document.querySelectorAll('.xterm-rows > div'), row => row.textContent),
+                }),
+              }).then(results => results[0]?.result)`);
+            // Changing the preference does not add proof to the old borrow.
+            await setBorrowConfirmation(true);
+            await waitForBorrowConfirmation(sessionId, "always");
+            await expect(mcp.run("bsk_webssh", execute)).rejects.toThrow(
+              "borrow this tab again and approve the request",
+            );
+            expect((await report()).checks).toMatchObject([
+              { check_id: check.check_id, outcome: "pending" },
+            ]);
+            expect(hostnameCalls).toBe(0);
+            expect(await terminalState()).toEqual({ submissions: "0", rows: [prompt] });
+            await mcp.run("bsk_tabs", { action: "return", ...target });
+
+            await workerEval(
+              `chrome.tabs.update(${userTab}, {active:true}).then(() => chrome.windows.update(${user.id}, {focused:true}))`,
+            );
+            const userTarget = await poll(async () =>
+              (
+                await send<{ targetInfos: { type: string; url: string; targetId: string }[] }>(
+                  "Target.getTargets",
+                )
+              ).targetInfos.find(
+                (candidate) => candidate.type === "page" && candidate.url === userUrl,
+              ),
+            );
+            const { sessionId: approvalSession } = await send<{ sessionId: string }>(
+              "Target.attachToTarget",
+              { targetId: userTarget.targetId, flatten: true },
+            );
+            const approve = async () => {
+              const point = await poll(() =>
+                evaluate<{ x: number; y: number } | undefined>(
+                  `(() => {
+                    const host = document.querySelector('browser-skill-overlay');
+                    const button = host?.shadowRoot?.querySelector('[data-slot="borrow-confirmation-allow-button"]');
+                    const box = button?.getBoundingClientRect();
+                    if (box?.width && box.height) return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+                  })()`,
+                  approvalSession,
+                ),
+              );
+              for (const type of ["mousePressed", "mouseReleased"]) {
+                await send(
+                  "Input.dispatchMouseEvent",
+                  { type, button: "left", clickCount: 1, ...point },
+                  approvalSession,
+                );
+              }
+            };
+            const borrow = mcp.startCall("bsk_tabs", { action: "borrow", ...target });
+            try {
+              const [approvedBorrow] = await Promise.all([borrow.promise, approve()]);
+              expect(approvedBorrow).toMatchObject({ tab_id: userTab });
+            } finally {
+              await send("Target.detachFromTarget", { sessionId: approvalSession }).catch(() => {});
+            }
+            expect(await listedTab()).toMatchObject({ tab_id: userTab, borrow_confirmed: true });
+            expect(await mcp.run("bsk_webssh", execute)).toMatchObject({
+              check_id: check.check_id,
+              command: "hostname",
+              outcome: "observed_success",
+              browser_evidence: "hostname_matched",
+              focus_verified: true,
+              echo_observed: true,
+              prompt_restored: true,
+              audited: true,
+              output: [hostname],
+            });
+            await expect(mcp.run("bsk_webssh", execute)).rejects.toThrow();
+            expect(hostnameCalls).toBe(1);
+            expect(await terminalState()).toEqual({
+              submissions: "1",
+              rows: [`${prompt} hostname`, hostname, prompt],
+            });
+            expect((await report()).checks).toMatchObject([
+              {
+                check_id: check.check_id,
+                command: "hostname",
+                outcome: "observed_success",
+                evidence_source: "browser_observation",
+              },
+            ]);
+            await mcp.run("bsk_tabs", { action: "return", ...target });
+            expect(await workerEval(`chrome.tabs.get(${userTab}).then(t=>t.windowId)`)).toBe(
+              user.id,
+            );
+            await mcp.run("bsk_session", { action: "stop", session: sessionId });
+            webSshSession = undefined;
+          } finally {
+            if (webSshSession) {
+              await mcp
+                .run("bsk_session", { action: "stop", session: webSshSession })
+                .catch(() => {});
+            }
+            await mcp.dispose();
+          }
+
+          await setBorrowConfirmation(false);
+          await waitForBorrowConfirmation(session, "never");
           await rpc("tool.tab_borrow", { session_id: session, tab_id: userTab });
           await command(["daemon", "revoke", grant.deviceId]);
           await poll(async () => (await rpc("system.status")).browsers?.length === 0);
           await poll(() =>
-            evaluate<boolean>(`chrome.tabs.get(${userTab}).then(t=>t.windowId===${user.id})`),
+            workerEval<boolean>(`chrome.tabs.get(${userTab}).then(t=>t.windowId===${user.id})`),
           );
           await poll(async () => {
-            const windows = await evaluate<{ id: number }[]>("chrome.windows.getAll()");
+            const windows = await workerEval<{ id: number }[]>("chrome.windows.getAll()");
             return !windows.some((w) => w.id === started.agent_window_id);
           });
-          expect((await evaluate<{ deviceId: string }>(readGrant)).deviceId).toBe(grant.deviceId);
+          expect((await workerEval<{ deviceId: string }>(readGrant)).deviceId).toBe(grant.deviceId);
           await expect(rpc("tool.snapshot", { session_id: session })).rejects.toBeDefined();
         },
       );

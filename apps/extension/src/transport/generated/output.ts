@@ -5242,6 +5242,11 @@ export interface TabCreateResult {
 export interface TabInfo {
   active?: boolean;
   /**
+   * True only for a committed borrow that the browser user explicitly
+   * approved for this session and tab.
+   */
+  borrow_confirmed?: boolean;
+  /**
    * Where the tab sits relative to the requesting session: `user` or
    * `agent`. `all` is a request-side filter only and never appears
    * on an individual tab entry.

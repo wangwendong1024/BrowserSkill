@@ -566,6 +566,7 @@ describe("Agent Window routing", () => {
       originalIndex: 0,
       originalPinned: false,
       originalGroupId: -1,
+      userConfirmed: true,
     });
 
     // Chrome Memory Saver / prerender replaces both an agentCreated tab (100 -> 200)
@@ -592,6 +593,7 @@ describe("Agent Window routing", () => {
     expect(f.task.agentCreatedTabs.has(200)).toBe(true);
     expect(f.task.agentCreatedTabs.has(100)).toBe(false);
     expect(f.task.borrowedTabs.get(205)?.tabId).toBe(205);
+    expect(f.task.borrowedTabs.get(205)?.userConfirmed).not.toBe(true);
     expect(f.task.borrowedTabs.has(105)).toBe(false);
 
     // tool.tab_return works on the replacement tabId (205) and returns it to window 1.

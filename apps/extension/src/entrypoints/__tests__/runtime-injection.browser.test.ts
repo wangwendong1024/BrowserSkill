@@ -298,20 +298,38 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)(
             })()`);
             };
             const allowBorrow = async (tabId: number) => {
+              const buttonCenter = () =>
+                tabEval<{ x: number; y: number } | null>(
+                  tabId,
+                  `const host = document.querySelector('browser-skill-overlay');
+                   const btn = host?.shadowRoot?.querySelector('[data-slot="borrow-confirmation-allow-button"]');
+                   if (!btn) return null;
+                   const { x, y, width, height } = btn.getBoundingClientRect();
+                   return width > 0 && height > 0 ? { x: x + width / 2, y: y + height / 2 } : null;`,
+                );
               await expect
-                .poll(
-                  () =>
-                    tabEval<boolean>(
-                      tabId,
-                      `const host = document.querySelector('browser-skill-overlay');
-                       const btn = host?.shadowRoot?.querySelector('[data-slot="borrow-confirmation-allow-button"]');
-                       if (!btn) return false;
-                       btn.click();
-                       return true;`,
-                    ),
-                  { timeout: 10_000 },
-                )
-                .toBe(true);
+                .poll(buttonCenter, { timeout: 10_000 })
+                .toMatchObject({ x: expect.any(Number), y: expect.any(Number) });
+              const center = await buttonCenter();
+              if (!center) throw new Error("The borrow confirmation closed before approval");
+              const targetId = await swEval<string>(
+                `chrome.debugger.getTargets().then(targets => targets.find(t => t.tabId === ${tabId})?.id)`,
+              );
+              const { sessionId: cdpTab } = await send<{ sessionId: string }>(
+                "Target.attachToTarget",
+                { targetId, flatten: true },
+              );
+              try {
+                for (const type of ["mousePressed", "mouseReleased"]) {
+                  await send(
+                    "Input.dispatchMouseEvent",
+                    { type, ...center, button: "left", clickCount: 1 },
+                    cdpTab,
+                  );
+                }
+              } finally {
+                await send("Target.detachFromTarget", { sessionId: cdpTab }).catch(() => {});
+              }
             };
 
             await pairLocalBrowser(send, { executable, env, worker });

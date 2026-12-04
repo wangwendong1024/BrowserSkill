@@ -100,7 +100,8 @@ fn webssh_definition() -> Value {
     let mut definition = tool::<WebSshArgs>(
         WEBSSH_TOOL,
         "Web SSH diagnostic policy and audit",
-        "Use with an explicitly authorized borrowed bastion tab. policy lists the exact read-only \
+        "Use with a local or device-paired bastion tab whose borrow was approved in the browser. \
+         policy lists the exact read-only \
          commands. validate checks one command for an opaque target_label and issues a check_id. \
          execute uses that receipt once on the specified session and tab, checking the operator's \
          expected origin, idle prompt and hostname, and verifying the visible terminal before \
