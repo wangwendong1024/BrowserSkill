@@ -1,13 +1,14 @@
 //! `bsk mcp`: BrowserSkill tools for Model Context Protocol clients.
 //!
 //! The server speaks newline-delimited JSON-RPC 2.0 on stdin/stdout and
-//! forwards each tool call to the local daemon over IPC, as the CLI does,
+//! forwards browser tool calls to the local daemon over IPC, as the CLI does,
 //! without starting a `bsk` process per call. Results, receipts and errors
 //! keep their CLI JSON shapes. Stdout carries protocol messages only; logs
 //! go to stderr.
 
 mod server;
 pub(crate) mod tools;
+mod webssh;
 
 pub use server::{Daemon, PROTOCOL_VERSIONS, serve};
 pub use tools::BASE_TOOL_NAMES;

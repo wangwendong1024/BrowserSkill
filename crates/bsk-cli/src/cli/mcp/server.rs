@@ -367,7 +367,10 @@ impl Server {
         {
             self.may_own_transient_record_session
                 .store(true, Ordering::Relaxed);
-        } else if !has_explicit_scope && (!has_explicit_session || name == "bsk_session") {
+        } else if name != tools::WEBSSH_TOOL
+            && !has_explicit_scope
+            && (!has_explicit_session || name == "bsk_session")
+        {
             self.may_own_transient_session
                 .store(true, Ordering::Relaxed);
         }

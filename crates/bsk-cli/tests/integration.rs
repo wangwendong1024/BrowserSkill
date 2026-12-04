@@ -106,5 +106,7 @@ mod tools_m7_ipc;
 mod tools_m8_ipc;
 #[path = "integration/tools_m9_ipc.rs"]
 mod tools_m9_ipc;
+#[path = "integration/webssh_mcp.rs"]
+mod webssh_mcp;
 #[path = "integration/ws_handshake.rs"]
 mod ws_handshake;

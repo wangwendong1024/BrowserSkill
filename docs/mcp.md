@@ -43,8 +43,9 @@ and [Codex MCP setup](https://learn.chatgpt.com/docs/extend/mcp?surface=cli).
 
 The server exposes 11 first-class base tools (`bsk_session`, `bsk_page`,
 `bsk_inspect`, `bsk_interact`, `bsk_plan`, `bsk_tabs`, `bsk_assist`,
-`bsk_ledger`, `bsk_debug`, `bsk_video`, and `bsk_record`), plus opt-in `bsk_recipe`
-when enabled by `BSK_RECIPES=1`. Each tool except `bsk_plan` has an
+`bsk_ledger`, `bsk_debug`, `bsk_video`, and `bsk_record`). Optional tools
+include `bsk_recipe` when enabled by `BSK_RECIPES=1` and `bsk_webssh` when
+enabled by `BSK_WEBSSH=1`. Each tool except `bsk_plan` has an
 `action` field; its schema and description list the available arguments. For example, use these MCP tool calls:
 
 1. `bsk_session` with `{"action":"browsers"}` to select the required browser
@@ -98,6 +99,26 @@ The MCP adapter provides 100% parity with CLI automation, inspection, file trans
 debugging, video recording, and trace v3 recording/export. Sensitive-value/keychain
 input is not implemented; avoid passing credentials in tool arguments when the client
 logs them. Protocol `"2.0"` is required across client, daemon, and extension.
+
+## Web SSH bastion workflow
+
+Set `BSK_WEBSSH=1` in the `bsk mcp` process environment to expose
+`bsk_webssh`. The `policy` action lists the exact command allowlist.
+`validate` takes a `command` and an opaque `target_label`, audits the
+decision, and returns a `check_id` for an allowed command. `record` takes
+that `check_id` and an `outcome` of `observed_success`, `observed_failure`,
+or `unconfirmed`. `report` takes a `target_label` and retrieves local
+check metadata. Times use UTC, and `evidence_source: "caller_observation"`
+identifies results reported by the MCP caller. Awaiting results show as
+`pending`. A malformed command
+returns risk `blocked`; an otherwise valid command outside the allowlist
+returns `approval_required`. The tool offers no approval endpoint.
+
+The operator executes each allowed command through the authorized bastion
+tab. BrowserSkill can observe that tab using the existing session and
+inspection tools. The policy result alone grants no browser or server
+authority. See the [Web SSH bastion guide](webssh-bastion.zh-CN.md) for
+configuration, scoped terminal inspection, and acceptance checks.
 
 ## Dynamic page reads (protocol 2.0)
 

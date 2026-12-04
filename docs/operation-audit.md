@@ -60,3 +60,18 @@ bsk session start --name "整理本周待办"
 扩展侧请求 `audit.request` 支持 `configure`、`list`、`get`、`delete`、`open_directory`。列表使用 `offset`/`limit`，每批最多 100 个任务；详情每批最多 500 个事件。服务内部生成操作关联 ID，扩展通过 `audit.context` 补充受控标签页上下文，CLI 传入的同名关联字段会被丢弃。
 
 事件包括 `started`、`named`、`operation_started`、`context`、`operation_finished`、`paused`、`resumed`、`user_interrupt`、`ended`。时间线按操作 ID 合并开始、上下文和结果事件，保留重复执行与重试。导出包含 `version`、`run` 和 `events`，导出进行中的任务时以开始导出的事件数为边界。
+
+## Web SSH 检查记录
+
+通过 `BSK_WEBSSH=1` 启用的 `bsk_webssh` 将命令校验和观察结果追加到运行
+MCP 的主机上的 `$BSK_HOME/webssh/operations.jsonl`。未设置 `BSK_HOME` 时使用
+当前用户的 `~/.bsk`。此文件独立于扩展中的操作审计开关，由运维人员按所属环境的
+访问权限和保留要求管理。同目录下的 `operations.lock` 协调本机 MCP 进程之间的并发访问。
+使用同一数据目录的 MCP 进程共享记录。资产代号用于查询，访问权限由系统账户及其目录权限管理。
+
+记录使用非敏感资产代号、UTC 时间、检查编号、校验决策、允许的固定命令和已观察的结果状态。
+拒绝事件保留决策，丢弃原始命令。报告仅查询这些元数据。终端回显、截图、认证凭据和
+推断的退出码均不进入此文件。日志不可用或达到 1 MiB 容量限制时，新校验返回失败。
+日志为待记录结果的检查预留容量。需要归档时，先逐项记录所有待处理结果，再停止使用
+同一数据目录的全部 MCP 进程，由运维人员按保留要求归档 `operations.jsonl`。
+参见 [Web SSH 堡垒机运维](webssh-bastion.zh-CN.md)。

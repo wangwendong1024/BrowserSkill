@@ -1,9 +1,10 @@
 //! The BrowserSkill MCP tools and their mapping onto daemon RPCs.
 //!
-//! Eleven base tools (plus opt-in `bsk_recipe`) provide full CLI parity, each
-//! selecting an operation with `action`, while `bsk_plan` runs several input
-//! actions in one call. Arguments use the CLI and protocol field names.
-//! Every call is validated against its action's protocol type before anything
+//! Eleven base tools and opt-in `bsk_recipe` provide CLI parity, while
+//! opt-in `bsk_webssh` handles local diagnostic policy and audit.
+//! Each tool selects an operation with `action`, except `bsk_plan`,
+//! which runs several browser input actions in one call.
+//! Browser calls are validated against each action's protocol type before anything
 //! reaches the daemon, and request context framing is enforced through
 //! [`ClientContext`] and compile-time `MethodSpec` rules so the daemon receives
 //! the requests the CLI would send.
@@ -36,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::server::Daemon;
+use super::webssh::{self, WebSshArgs};
 use crate::cli::business_rpc::{self, ClientContext, ipc_timeout};
 use crate::cli::error::{CliError, mcp_json_error_value};
 use crate::cli::{
@@ -70,9 +72,16 @@ pub const BASE_TOOL_NAMES: [&str; 11] = [
 
 /// Opt-in, so it costs clients nothing unless they ask for it with `BSK_RECIPES=1`.
 const RECIPE_TOOL: &str = "bsk_recipe";
+pub(super) const WEBSSH_TOOL: &str = "bsk_webssh";
+
+fn webssh_enabled() -> bool {
+    std::env::var("BSK_WEBSSH").as_deref() == Ok("1")
+}
 
 pub(crate) fn exists(name: &str) -> bool {
-    BASE_TOOL_NAMES.contains(&name) || (name == RECIPE_TOOL && recipe::enabled())
+    BASE_TOOL_NAMES.contains(&name)
+        || (name == RECIPE_TOOL && recipe::enabled())
+        || (name == WEBSSH_TOOL && webssh_enabled())
 }
 
 /// `tools/list` entries.
@@ -81,7 +90,29 @@ pub(crate) fn definitions() -> Vec<Value> {
     if recipe::enabled() {
         definitions.push(recipe_definition());
     }
+    if webssh_enabled() {
+        definitions.push(webssh_definition());
+    }
     definitions
+}
+
+fn webssh_definition() -> Value {
+    let mut definition = tool::<WebSshArgs>(
+        WEBSSH_TOOL,
+        "Web SSH diagnostic policy and audit",
+        "Use with an operator-authorized bastion tab. policy lists the exact read-only commands. \
+         validate checks one command for an opaque target_label and records its decision. For an \
+         allowed command, share the canonical command with the operator to enter in the confirmed \
+         terminal. Then observe fresh evidence and record its status using check_id. Use report \
+         with target_label to read local audit metadata. This tool never controls a browser or \
+         executes commands. Keep credentials, raw terminal output, and URLs out of tool arguments.",
+        Hints::default(),
+    );
+    // The action-tagged union describes each variant, while MCP requires an object root.
+    definition["inputSchema"]["type"] = json!("object");
+    definition["inputSchema"]["required"] = json!(["action"]);
+    definition["annotations"]["openWorldHint"] = json!(false);
+    definition
 }
 
 fn recipe_definition() -> Value {
@@ -632,6 +663,16 @@ async fn run(
     name: &str,
     arguments: Value,
 ) -> Result<Reply, CliError> {
+    if name == WEBSSH_TOOL && webssh_enabled() {
+        // Serde's detailed errors may quote untrusted values and unknown field names.
+        let args = serde_json::from_value::<WebSshArgs>(arguments)
+            .map_err(|_| invalid("invalid Web SSH policy arguments; consult the tool schema"))?;
+        let result = tokio::task::spawn_blocking(move || webssh::run(args))
+            .await
+            .map_err(|_| CliError::Local(anyhow::anyhow!("Web SSH policy task failed")))?;
+        return result.map(Reply::json);
+    }
+
     // Treat explicit nulls as omitted arguments, as optional CLI flags are.
     let arguments = match arguments {
         Value::Null => Value::Object(Map::new()),
