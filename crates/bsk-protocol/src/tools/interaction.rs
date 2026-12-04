@@ -393,6 +393,10 @@ pub struct PressParams {
     /// expression such as `Ctrl+A` / `Meta+Shift+P`. Modifiers in the
     /// compound form combine with anything supplied via `modifiers`.
     pub key: String,
+    /// Require a local borrowed tab under target control and recheck the
+    /// pinned recipient before both the keydown and a separate printable char.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_borrowed_focus: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modifiers: Option<Vec<KeyModifier>>,
     /// Optional target to focus before dispatching the key.

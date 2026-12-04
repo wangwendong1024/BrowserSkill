@@ -642,6 +642,7 @@ async fn press_round_trips_compound_key() {
         PressParams {
             session_id,
             key: "Ctrl+A".into(),
+            require_borrowed_focus: false,
             modifiers: None,
             ref_: None,
             selector: None,
@@ -860,6 +861,7 @@ async fn m7_tools_propagate_extension_errors() {
         PressParams {
             session_id: session_id.clone(),
             key: "Enter".into(),
+            require_borrowed_focus: false,
             modifiers: None,
             ref_: None,
             selector: None,

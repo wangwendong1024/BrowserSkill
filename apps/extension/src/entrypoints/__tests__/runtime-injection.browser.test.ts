@@ -14,6 +14,47 @@ const defaultCli = path.resolve(
   "../../target/debug",
   process.platform === "win32" ? "bsk.exe" : "bsk",
 );
+const webSshFixture = (
+  hostname: string,
+  promptText: string,
+) => `<!doctype html><html lang="en"><meta charset="utf-8">
+  <title>Web SSH fixture</title>
+  <input id="decoy" aria-label="Unrelated input">
+  <section class="xterm" data-submits="0">
+    <div class="xterm-rows"><div>${promptText} hostname</div><div>${hostname}</div><div>${promptText}</div></div>
+    <textarea class="xterm-helper-textarea" aria-label="Terminal input" rows="1"></textarea>
+  </section>
+  <script>
+    const terminal = document.querySelector('.xterm');
+    const rows = terminal.querySelector('.xterm-rows');
+    const input = terminal.querySelector('textarea');
+    const decoy = document.querySelector('#decoy');
+    const prompt = ${JSON.stringify(promptText)};
+    input.addEventListener('input', () => {
+      rows.lastElementChild.textContent = input.value ? prompt + ' ' + input.value : prompt;
+    });
+    input.addEventListener('keydown', async (event) => {
+      if (terminal.dataset.redirectFocus === '1') {
+        queueMicrotask(() => decoy.focus());
+        return;
+      }
+      if (!event.isTrusted || event.key !== 'Enter' || event.isComposing || event.repeat) return;
+      event.preventDefault();
+      terminal.dataset.submits = String(Number(terminal.dataset.submits) + 1);
+      const command = input.value;
+      input.value = '';
+      const output = document.createElement('div');
+      if (command === 'hostname') {
+        const response = await fetch('/webssh-fixture-hostname', { method: 'POST' });
+        output.textContent = response.ok ? await response.text() : 'hostname failed';
+      } else {
+        output.textContent = command === 'df -h' ? 'fixture disk summary' : 'unexpected command';
+      }
+      const nextPrompt = document.createElement('div');
+      nextPrompt.textContent = prompt;
+      rows.append(output, nextPrompt);
+    });
+  </script>`;
 
 type Send = <T = Record<string, unknown>>(
   method: string,
@@ -58,6 +99,10 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)(
   "Wave 5A MV3 runtime injection & orphan window reaping",
   () => {
     it("enforces zero static manifest content_scripts, on-demand Tier A/B activation, overlay/marker isolation, and SW-restart orphan window cleanup", async () => {
+      const webSshHostname = (await runExecFile("hostname", [])).stdout.trim();
+      expect(webSshHostname).toMatch(/^[a-z0-9][a-z0-9._-]*$/i);
+      const webSshPrompt = `ops@${webSshHostname}:~$`;
+      let hostnameCalls = 0;
       const distDir = path.resolve("dist/chrome-mv3");
       const shippedManifest = JSON.parse(
         await readFile(path.join(distDir, "manifest.json"), "utf8"),
@@ -120,6 +165,22 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)(
           res.end(`<!doctype html><title>Record Target</title>
           <input id="secret" aria-label="Secret" value="top-secret">
           <button id="real-btn" type="button">Real Page Action</button>`);
+          return;
+        }
+        if (req.url === "/webssh-fixture") {
+          res.end(webSshFixture(webSshHostname, webSshPrompt));
+          return;
+        }
+        if (req.url === "/webssh-fixture-hostname" && req.method === "POST") {
+          hostnameCalls += 1;
+          res.setHeader("Content-Type", "text/plain; charset=utf-8");
+          void runExecFile("hostname", []).then(
+            ({ stdout }) => res.end(stdout.trim()),
+            () => {
+              res.statusCode = 500;
+              res.end();
+            },
+          );
           return;
         }
         res.end(`<!doctype html><head><script>window.__bskMessages=[];window.addEventListener("message",function(e){window.__bskMessages.push(e.data);});</script></head><body><title>User Page ${req.url}</title>
@@ -236,6 +297,22 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)(
               return res?.result;
             })()`);
             };
+            const allowBorrow = async (tabId: number) => {
+              await expect
+                .poll(
+                  () =>
+                    tabEval<boolean>(
+                      tabId,
+                      `const host = document.querySelector('browser-skill-overlay');
+                       const btn = host?.shadowRoot?.querySelector('[data-slot="borrow-confirmation-allow-button"]');
+                       if (!btn) return false;
+                       btn.click();
+                       return true;`,
+                    ),
+                  { timeout: 10_000 },
+                )
+                .toBe(true);
+            };
 
             await pairLocalBrowser(send, { executable, env, worker });
             await expect
@@ -337,20 +414,7 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)(
             );
             const borrowPromise = cli("tab", "borrow", "--session", sessionId, String(userTabId));
 
-            await expect
-              .poll(
-                () =>
-                  tabEval<boolean>(
-                    userTabId,
-                    `const host = document.querySelector('browser-skill-overlay');
-                   const btn = host?.shadowRoot?.querySelector('[data-slot="borrow-confirmation-allow-button"]');
-                   if (!btn) return false;
-                   btn.click();
-                   return true;`,
-                  ),
-                { timeout: 10_000 },
-              )
-              .toBe(true);
+            await allowBorrow(userTabId);
 
             const borrowed = await borrowPromise;
             expect(borrowed.tab_id).toBe(userTabId);
@@ -545,6 +609,183 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)(
             await expect
               .poll(() => swEval<unknown[]>("chrome.scripting.getRegisteredContentScripts()"))
               .toEqual([]);
+
+            // A real MCP connection borrows a loopback-only terminal fixture.
+            const { createMcpRegressionClient } = await import(
+              new URL(
+                "../../../../../evals/browser/cases/regression/cooperation/mcp-client.mjs",
+                import.meta.url,
+              ).href
+            );
+            const terminalTab = await swEval<number>(`(async () => {
+              const tab = await chrome.tabs.create({ windowId: ${userWindowId}, url: ${JSON.stringify(`${baseUrl}/webssh-fixture`)}, active: true });
+              await chrome.windows.update(${userWindowId}, { focused: true });
+              return tab.id;
+            })()`);
+            await expect
+              .poll(() => tabEval(terminalTab, "return document.title;"))
+              .toBe("Web SSH fixture");
+            const mcp = await createMcpRegressionClient(executable, { ...env, BSK_WEBSSH: "1" });
+            let terminalSession: string | undefined;
+            try {
+              const started = await mcp.run("bsk_session", { action: "start" });
+              terminalSession = started.session_id;
+              expect(terminalSession).toEqual(expect.any(String));
+              expect(started.interaction.borrow_confirmation).toBe("always");
+              await swEval(
+                `chrome.tabs.update(${terminalTab}, { active: true }).then(() => chrome.windows.update(${userWindowId}, { focused: true }))`,
+              );
+              const target = { session: terminalSession, tab_id: terminalTab };
+              const borrow = mcp.startCall("bsk_tabs", { action: "borrow", ...target });
+              await allowBorrow(terminalTab);
+              expect(await borrow.promise).toMatchObject({ tab_id: terminalTab });
+
+              const targetLabel = "runtime-terminal-fixture";
+              const check = await mcp.run("bsk_webssh", {
+                action: "validate",
+                command: "hostname",
+                target_label: targetLabel,
+              });
+              expect(check).toMatchObject({ allowed: true, check_id: expect.any(String) });
+              const execute = {
+                action: "execute",
+                check_id: check.check_id,
+                expected_origin: baseUrl,
+                expected_prompt: webSshPrompt,
+                expected_hostname: webSshHostname,
+                ...target,
+              };
+              const fixtureState = () =>
+                tabEval<{ submissions: string; decoy: string; draft: string; rows: string[] }>(
+                  terminalTab,
+                  `return {
+                    submissions: document.querySelector('.xterm').dataset.submits,
+                    decoy: document.querySelector('#decoy').value,
+                    draft: document.querySelector('.xterm-helper-textarea').value,
+                    rows: Array.from(document.querySelectorAll('.xterm-rows > div'), row => row.textContent),
+                  };`,
+                );
+
+              await tabEval(
+                terminalTab,
+                `const input = document.querySelector('textarea');
+                 input.focus();
+                 input.value = 'unfinished';
+                 input.dispatchEvent(new Event('input'));`,
+              );
+              await expect(mcp.run("bsk_webssh", execute)).rejects.toThrow();
+              expect(await fixtureState()).toMatchObject({ submissions: "0", decoy: "" });
+
+              await tabEval(
+                terminalTab,
+                `const input = document.querySelector('textarea');
+                 input.value = '';
+                 input.dispatchEvent(new Event('input'));
+                 document.querySelector('.xterm').dataset.redirectFocus = '1';
+                 document.querySelector('#decoy').focus();`,
+              );
+              const focusCheck = await mcp.run("bsk_webssh", {
+                action: "validate",
+                command: "hostname",
+                target_label: "runtime-terminal-focus-refusal",
+              });
+              const refusedFocus = await mcp.run("bsk_webssh", {
+                ...execute,
+                check_id: focusCheck.check_id,
+              });
+              expect(refusedFocus).toMatchObject({
+                browser_evidence: "input_unconfirmed",
+                outcome: "unconfirmed",
+                echo_observed: false,
+                audited: true,
+              });
+              expect(await fixtureState()).toMatchObject({
+                submissions: "0",
+                decoy: "",
+                draft: "",
+              });
+
+              await tabEval(
+                terminalTab,
+                `delete document.querySelector('.xterm').dataset.redirectFocus;
+                 document.querySelector('textarea').focus();`,
+              );
+              const baseline = await fixtureState();
+              expect(baseline.rows).toEqual([
+                `${webSshPrompt} hostname`,
+                webSshHostname,
+                webSshPrompt,
+              ]);
+              expect(await mcp.run("bsk_webssh", execute)).toMatchObject({
+                check_id: check.check_id,
+                command: "hostname",
+                outcome: "observed_success",
+                browser_evidence: "hostname_matched",
+                focus_verified: true,
+                echo_observed: true,
+                prompt_restored: true,
+                audited: true,
+                output: [webSshHostname],
+              });
+              await expect(mcp.run("bsk_webssh", execute)).rejects.toThrow();
+              expect(hostnameCalls).toBe(1);
+              expect(await fixtureState()).toEqual({
+                submissions: "1",
+                decoy: "",
+                draft: "",
+                rows: [
+                  ...baseline.rows.slice(0, -1),
+                  `${webSshPrompt} hostname`,
+                  webSshHostname,
+                  webSshPrompt,
+                ],
+              });
+              expect(
+                await mcp.run("bsk_webssh", { action: "report", target_label: targetLabel }),
+              ).toMatchObject({
+                checks: [
+                  {
+                    check_id: check.check_id,
+                    command: "hostname",
+                    outcome: "observed_success",
+                    evidence_source: "browser_observation",
+                  },
+                ],
+              });
+              const disk = await mcp.run("bsk_webssh", {
+                action: "validate",
+                command: "df -h",
+                target_label: targetLabel,
+              });
+              expect(
+                await mcp.run("bsk_webssh", { ...execute, check_id: disk.check_id }),
+              ).toMatchObject({
+                command: "df -h",
+                browser_evidence: "completed",
+                prompt_restored: true,
+                outcome: "unconfirmed",
+                output: ["fixture disk summary"],
+                audited: true,
+              });
+              expect(hostnameCalls).toBe(1);
+              await mcp.run("bsk_tabs", { action: "return", ...target });
+              expect(
+                await swEval(`chrome.tabs.get(${terminalTab}).then(tab => tab.windowId)`),
+              ).toBe(userWindowId);
+              await mcp.run("bsk_session", { action: "stop", session: terminalSession });
+              terminalSession = undefined;
+            } finally {
+              if (terminalSession) {
+                await mcp
+                  .run("bsk_session", { action: "stop", session: terminalSession })
+                  .catch(() => {});
+              }
+              try {
+                await mcp.dispose();
+              } finally {
+                await swEval(`chrome.tabs.remove(${terminalTab})`).catch(() => {});
+              }
+            }
 
             // =========================================================================
             // Counterexample C: Recording + Cooperation zero self-pollution & overlay filter

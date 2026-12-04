@@ -9,6 +9,7 @@
 mod server;
 pub(crate) mod tools;
 mod webssh;
+mod webssh_browser;
 
 pub use server::{Daemon, PROTOCOL_VERSIONS, serve};
 pub use tools::BASE_TOOL_NAMES;

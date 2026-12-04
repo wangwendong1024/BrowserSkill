@@ -1,7 +1,7 @@
 //! The BrowserSkill MCP tools and their mapping onto daemon RPCs.
 //!
 //! Eleven base tools and opt-in `bsk_recipe` provide CLI parity, while
-//! opt-in `bsk_webssh` handles local diagnostic policy and audit.
+//! opt-in `bsk_webssh` handles guarded terminal diagnostics and audit.
 //! Each tool selects an operation with `action`, except `bsk_plan`,
 //! which runs several browser input actions in one call.
 //! Browser calls are validated against each action's protocol type before anything
@@ -100,18 +100,21 @@ fn webssh_definition() -> Value {
     let mut definition = tool::<WebSshArgs>(
         WEBSSH_TOOL,
         "Web SSH diagnostic policy and audit",
-        "Use with an operator-authorized bastion tab. policy lists the exact read-only commands. \
-         validate checks one command for an opaque target_label and records its decision. For an \
-         allowed command, share the canonical command with the operator to enter in the confirmed \
-         terminal. Then observe fresh evidence and record its status using check_id. Use report \
-         with target_label to read local audit metadata. This tool never controls a browser or \
-         executes commands. Keep credentials, raw terminal output, and URLs out of tool arguments.",
-        Hints::default(),
+        "Use with an explicitly authorized borrowed bastion tab. policy lists the exact read-only \
+         commands. validate checks one command for an opaque target_label and issues a check_id. \
+         execute uses that receipt once on the specified session and tab, checking the operator's \
+         expected origin, idle prompt and hostname, and verifying the visible terminal before \
+         input and submission. Review its evidence and stop if input or submission is uncertain. \
+         report retrieves local audit metadata. record is for manually observed checks only. \
+         Keep credentials and raw terminal output out of tool arguments.",
+        Hints {
+            destructive: true,
+            ..Hints::default()
+        },
     );
     // The action-tagged union describes each variant, while MCP requires an object root.
     definition["inputSchema"]["type"] = json!("object");
     definition["inputSchema"]["required"] = json!(["action"]);
-    definition["annotations"]["openWorldHint"] = json!(false);
     definition
 }
 
@@ -438,13 +441,13 @@ impl CallControl {
 
 /// One tool call's connection to the daemon.
 #[derive(Clone)]
-struct Link {
+pub(super) struct Link {
     sock: PathBuf,
     control: Arc<CallControl>,
 }
 
 impl Link {
-    async fn rpc(
+    pub(super) async fn rpc(
         &self,
         ctx: &ClientContext,
         method: Method,
@@ -667,6 +670,13 @@ async fn run(
         // Serde's detailed errors may quote untrusted values and unknown field names.
         let args = serde_json::from_value::<WebSshArgs>(arguments)
             .map_err(|_| invalid("invalid Web SSH policy arguments; consult the tool schema"))?;
+        if let WebSshArgs::Execute(args) = args {
+            super::webssh_browser::validate(&args)?;
+            let link = connect(daemon, control).await?;
+            return super::webssh_browser::execute(&link, conn_scope, args)
+                .await
+                .map(Reply::json);
+        }
         let result = tokio::task::spawn_blocking(move || webssh::run(args))
             .await
             .map_err(|_| CliError::Local(anyhow::anyhow!("Web SSH policy task failed")))?;

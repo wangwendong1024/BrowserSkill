@@ -105,19 +105,38 @@ logs them. Protocol `"2.0"` is required across client, daemon, and extension.
 Set `BSK_WEBSSH=1` in the `bsk mcp` process environment to expose
 `bsk_webssh`. The `policy` action lists the exact command allowlist.
 `validate` takes a `command` and an opaque `target_label`, audits the
-decision, and returns a `check_id` for an allowed command. `record` takes
-that `check_id` and an `outcome` of `observed_success`, `observed_failure`,
-or `unconfirmed`. `report` takes a `target_label` and retrieves local
-check metadata. Times use UTC, and `evidence_source: "caller_observation"`
-identifies results reported by the MCP caller. Awaiting results show as
-`pending`. A malformed command
-returns risk `blocked`; an otherwise valid command outside the allowlist
-returns `approval_required`. The tool offers no approval endpoint.
+decision, and returns a `check_id` for an allowed command. A malformed command
+returns risk `blocked`. A command outside the allowlist returns
+`approval_required` when the input otherwise passes validation. The bastion's
+existing approval process governs commands outside the allowlist.
 
-The operator executes each allowed command through the authorized bastion
-tab. BrowserSkill can observe that tab using the existing session and
-inspection tools. The policy result alone grants no browser or server
-authority. See the [Web SSH bastion guide](webssh-bastion.zh-CN.md) for
+`execute` takes the resulting `check_id`, `session`, `tab_id`,
+`expected_origin`, `expected_prompt`, and `expected_hostname`. It requires
+an explicitly borrowed tab and a target-policy session. The operator confirms
+the borrow in Chrome and supplies the HTTPS page origin, exact idle prompt, and
+hostname. Isolated tests may use an HTTP origin on `127.0.0.1`. BrowserSkill uses the
+focused input of one supported xterm in the main document, checks its visible
+command echo before pressing Enter once, and reports the outcome from new
+terminal observations. `execute` returns `browser_evidence` and the
+`focus_verified`, `echo_observed`, and `prompt_restored` flags. It returns
+bounded output only after observing the matching command echo and a fresh
+prompt. A restored prompt alone establishes completion. `hostname` uses the
+actual output to check the operator-supplied hostname.
+
+An execution receipt is single-use. When `audited` is false, the execution's
+final audit record could not be confirmed. Inspect the terminal and the
+audit report before any new check if the reply is incomplete or ambiguous.
+
+~~The operator executes each allowed command through the authorized bastion
+tab.~~ The manual workflow remains available for other terminal layouts.
+`record` takes a manual check's `check_id` and an `outcome` of
+`observed_success`, `observed_failure`, or `unconfirmed`. Automated
+execution receipts use their recorded result. `report` takes a
+`target_label` and retrieves local check metadata with UTC timestamps and
+evidence sources. Automated rows include `dispatch_status`,
+`browser_evidence`, and `evidence_source: "browser_observation"`.
+`dispatch_unconfirmed` identifies a claimed check without a recorded final
+result. See the [Web SSH bastion guide](webssh-bastion.zh-CN.md) for
 configuration, scoped terminal inspection, and acceptance checks.
 
 ## Dynamic page reads (protocol 2.0)

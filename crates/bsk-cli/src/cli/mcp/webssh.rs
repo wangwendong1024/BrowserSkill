@@ -35,8 +35,21 @@ pub(super) enum WebSshArgs {
     },
     /// Record the outcome the caller observed after an operator-led check.
     Record { check_id: String, outcome: Outcome },
+    /// Execute one previously checked command in the operator-authorized terminal.
+    Execute(ExecuteArgs),
     /// Read local check decisions and reported outcomes for one asset.
     Report { target_label: String },
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ExecuteArgs {
+    pub check_id: String,
+    pub session: String,
+    pub tab_id: i64,
+    pub expected_origin: String,
+    pub expected_prompt: String,
+    pub expected_hostname: String,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -45,6 +58,36 @@ pub(super) enum Outcome {
     ObservedSuccess,
     ObservedFailure,
     Unconfirmed,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum BrowserEvidence {
+    NotSent,
+    InputUnconfirmed,
+    SubmittedUnconfirmed,
+    Completed,
+    HostnameMatched,
+    HostnameMismatch,
+}
+
+impl BrowserEvidence {
+    pub(super) fn dispatch_status(self) -> &'static str {
+        match self {
+            Self::NotSent => "not_sent",
+            Self::InputUnconfirmed => "input_unconfirmed",
+            Self::SubmittedUnconfirmed => "submitted_unconfirmed",
+            Self::Completed | Self::HostnameMatched | Self::HostnameMismatch => "completed",
+        }
+    }
+
+    pub(super) fn outcome(self) -> Outcome {
+        match self {
+            Self::HostnameMatched => Outcome::ObservedSuccess,
+            Self::HostnameMismatch => Outcome::ObservedFailure,
+            _ => Outcome::Unconfirmed,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -113,6 +156,15 @@ enum Event {
         recorded_at: String,
         outcome: Outcome,
     },
+    BrowserClaim {
+        check_id: Uuid,
+        claimed_at: String,
+    },
+    BrowserFinish {
+        check_id: Uuid,
+        finished_at: String,
+        evidence: BrowserEvidence,
+    },
 }
 
 struct RecordedOutcome {
@@ -120,17 +172,52 @@ struct RecordedOutcome {
     outcome: Outcome,
 }
 
+struct BrowserAttempt {
+    claimed_at: String,
+    finished: Option<BrowserResult>,
+}
+
+struct BrowserResult {
+    finished_at: String,
+    evidence: BrowserEvidence,
+}
+
 struct Check {
     checked_at: String,
     target_label: String,
     verdict: Decision,
     recorded: Option<RecordedOutcome>,
+    browser: Option<BrowserAttempt>,
 }
 
 impl Check {
     fn response(&self) -> Value {
         let mut row = self.verdict.response();
         row["checked_at"] = json!(self.checked_at);
+        row["browser_evidence"] = Value::Null;
+        row["claimed_at"] = Value::Null;
+        if let Some(browser) = &self.browser {
+            row["claimed_at"] = json!(browser.claimed_at);
+            row["evidence_source"] = json!("browser_observation");
+            if let Some(finished) = &browser.finished {
+                row["dispatch_status"] = json!(finished.evidence.dispatch_status());
+                row["browser_evidence"] = json!(finished.evidence);
+                row["outcome"] = json!(finished.evidence.outcome());
+                row["recorded_at"] = json!(finished.finished_at);
+            } else {
+                row["dispatch_status"] = json!("dispatch_unconfirmed");
+                row["outcome"] = json!(Outcome::Unconfirmed);
+                row["recorded_at"] = Value::Null;
+            }
+            return row;
+        }
+        if matches!(self.verdict, Decision::Allowed { .. }) {
+            row["dispatch_status"] = json!("manual");
+            row["evidence_source"] = json!(EVIDENCE_SOURCE);
+        } else {
+            row["dispatch_status"] = Value::Null;
+            row["evidence_source"] = Value::Null;
+        }
         if let Some(recorded) = &self.recorded {
             row["outcome"] = json!(recorded.outcome);
             row["recorded_at"] = json!(recorded.recorded_at);
@@ -215,6 +302,7 @@ impl Audit {
                     target_label,
                     verdict,
                     recorded: None,
+                    browser: None,
                 });
             }
             Event::Record {
@@ -228,12 +316,57 @@ impl Audit {
                     .context("orphan WebSSH audit outcome")?;
                 let check = &mut self.checks[*index];
                 ensure!(
-                    check.recorded.is_none() && valid_timestamp(&recorded_at),
+                    check.recorded.is_none()
+                        && check.browser.is_none()
+                        && valid_timestamp(&recorded_at),
                     "invalid WebSSH audit outcome"
                 );
                 check.recorded = Some(RecordedOutcome {
                     recorded_at,
                     outcome,
+                });
+                self.pending -= 1;
+            }
+            Event::BrowserClaim {
+                check_id,
+                claimed_at,
+            } => {
+                let index = self
+                    .allowed
+                    .get(&check_id)
+                    .context("orphan WebSSH browser claim")?;
+                let check = &mut self.checks[*index];
+                ensure!(
+                    check.recorded.is_none()
+                        && check.browser.is_none()
+                        && valid_timestamp(&claimed_at),
+                    "invalid WebSSH browser claim"
+                );
+                check.browser = Some(BrowserAttempt {
+                    claimed_at,
+                    finished: None,
+                });
+            }
+            Event::BrowserFinish {
+                check_id,
+                finished_at,
+                evidence,
+            } => {
+                let index = self
+                    .allowed
+                    .get(&check_id)
+                    .context("orphan WebSSH browser finish")?;
+                let browser = self.checks[*index]
+                    .browser
+                    .as_mut()
+                    .context("unclaimed WebSSH browser finish")?;
+                ensure!(
+                    browser.finished.is_none() && valid_timestamp(&finished_at),
+                    "invalid WebSSH browser finish"
+                );
+                browser.finished = Some(BrowserResult {
+                    finished_at,
+                    evidence,
                 });
                 self.pending -= 1;
             }
@@ -342,9 +475,17 @@ fn report(audit: &Audit, target_label: &str) -> Value {
         .filter(|check| check.target_label == target_label)
         .map(Check::response)
         .collect();
+    let evidence_source = if checks
+        .iter()
+        .any(|check| check["evidence_source"] == "browser_observation")
+    {
+        "per_check"
+    } else {
+        EVIDENCE_SOURCE
+    };
     json!({
         "target_label": target_label,
-        "evidence_source": EVIDENCE_SOURCE,
+        "evidence_source": evidence_source,
         "checks": checks,
     })
 }
@@ -364,7 +505,101 @@ fn policy() -> Value {
         "mode": "read_only_allowlist",
         "allowed_exact_commands": ALLOWLIST,
         "remote_execution": false,
+        "browser_execution": "operator_authorized_borrowed_terminal",
         "audit_limit_bytes": MAX_AUDIT_BYTES,
+    })
+}
+
+fn receipt_uuid(check_id: &str) -> Result<Uuid, CliError> {
+    Uuid::parse_str(check_id).map_err(|_| {
+        CliError::invalid_params(anyhow!("check_id must be a WebSSH check receipt UUID"))
+    })
+}
+
+fn unknown_receipt() -> CliError {
+    CliError::invalid_params(anyhow!("unknown WebSSH check receipt"))
+}
+
+fn with_audit_receipt<T>(
+    dir: &Path,
+    check_id: &str,
+    run: impl FnOnce(&Path, &mut Audit, Uuid, usize) -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    let check_id = receipt_uuid(check_id)?;
+    if !dir.try_exists().context("check WebSSH audit directory")? {
+        return Err(unknown_receipt());
+    }
+    let _lock = lock_audit(dir)?;
+    let path = dir.join("operations.jsonl");
+    let mut audit = Audit::read(&path)?;
+    let index = *audit.allowed.get(&check_id).ok_or_else(unknown_receipt)?;
+    run(&path, &mut audit, check_id, index)
+}
+
+/// Consume the receipt durably before any WebSSH input can be sent.
+pub(super) fn claim_browser(check_id: &str) -> Result<String, CliError> {
+    claim_browser_at(&crate::daemon::paths::bsk_home()?.join("webssh"), check_id)
+}
+
+fn claim_browser_at(dir: &Path, check_id: &str) -> Result<String, CliError> {
+    with_audit_receipt(dir, check_id, |path, audit, check_id, index| {
+        let check = &audit.checks[index];
+        if check.recorded.is_some() || check.browser.is_some() {
+            return Err(CliError::invalid_params(anyhow!(
+                "WebSSH check receipt already used; inspect the audit before proceeding"
+            )));
+        }
+        let Decision::Allowed { command, .. } = &check.verdict else {
+            return Err(unknown_receipt());
+        };
+        let command = command.clone();
+        audit.append(
+            dir,
+            path,
+            Event::BrowserClaim {
+                check_id,
+                claimed_at: now()?,
+            },
+        )?;
+        Ok(command)
+    })
+}
+
+pub(super) fn finish_browser(check_id: &str, evidence: BrowserEvidence) -> Result<(), CliError> {
+    finish_browser_at(
+        &crate::daemon::paths::bsk_home()?.join("webssh"),
+        check_id,
+        evidence,
+    )
+}
+
+fn finish_browser_at(
+    dir: &Path,
+    check_id: &str,
+    evidence: BrowserEvidence,
+) -> Result<(), CliError> {
+    with_audit_receipt(dir, check_id, |path, audit, check_id, index| {
+        let browser = audit.checks[index].browser.as_ref().ok_or_else(|| {
+            CliError::invalid_params(anyhow!("WebSSH check receipt has no browser attempt"))
+        })?;
+        if let Some(finished) = &browser.finished {
+            if finished.evidence == evidence {
+                return Ok(());
+            }
+            return Err(CliError::invalid_params(anyhow!(
+                "WebSSH browser attempt already has different evidence"
+            )));
+        }
+        audit.append(
+            dir,
+            path,
+            Event::BrowserFinish {
+                check_id,
+                finished_at: now()?,
+                evidence,
+            },
+        )?;
+        Ok(())
     })
 }
 
@@ -380,6 +615,9 @@ fn run_at(dir: &Path, args: WebSshArgs) -> Result<Value, CliError> {
     let path = dir.join("operations.jsonl");
     match args {
         WebSshArgs::Policy {} => Ok(policy()),
+        WebSshArgs::Execute(_) => Err(CliError::invalid_params(anyhow!(
+            "WebSSH execute must use the browser request handler"
+        ))),
         WebSshArgs::Validate {
             command,
             target_label,
@@ -402,37 +640,34 @@ fn run_at(dir: &Path, args: WebSshArgs) -> Result<Value, CliError> {
             Ok(response)
         }
         WebSshArgs::Record { check_id, outcome } => {
-            let check_id = Uuid::parse_str(&check_id).map_err(|_| {
-                CliError::invalid_params(anyhow!("check_id must be a WebSSH check receipt UUID"))
-            })?;
-            let unknown_receipt =
-                || CliError::invalid_params(anyhow!("unknown WebSSH check receipt"));
-            if !dir.try_exists().context("check WebSSH audit directory")? {
-                return Err(unknown_receipt());
-            }
-            let _lock = lock_audit(dir)?;
-            let mut audit = Audit::read(&path)?;
-            let index = audit.allowed.get(&check_id).ok_or_else(unknown_receipt)?;
-            if let Some(recorded) = &audit.checks[*index].recorded {
-                if recorded.outcome == outcome {
-                    return Ok(recorded_response(check_id, outcome, &recorded.recorded_at));
+            with_audit_receipt(dir, &check_id, |path, audit, check_id, index| {
+                let check = &audit.checks[index];
+                if check.browser.is_some() {
+                    return Err(CliError::invalid_params(anyhow!(
+                        "WebSSH browser receipts are settled by the browser request handler"
+                    )));
                 }
-                return Err(CliError::invalid_params(anyhow!(
-                    "WebSSH check receipt already has a different outcome"
-                )));
-            }
-            let recorded_at = now()?;
-            let response = recorded_response(check_id, outcome, &recorded_at);
-            audit.append(
-                dir,
-                &path,
-                Event::Record {
-                    check_id,
-                    recorded_at,
-                    outcome,
-                },
-            )?;
-            Ok(response)
+                if let Some(recorded) = &check.recorded {
+                    if recorded.outcome == outcome {
+                        return Ok(recorded_response(check_id, outcome, &recorded.recorded_at));
+                    }
+                    return Err(CliError::invalid_params(anyhow!(
+                        "WebSSH check receipt already has a different outcome"
+                    )));
+                }
+                let recorded_at = now()?;
+                let response = recorded_response(check_id, outcome, &recorded_at);
+                audit.append(
+                    dir,
+                    path,
+                    Event::Record {
+                        check_id,
+                        recorded_at,
+                        outcome,
+                    },
+                )?;
+                Ok(response)
+            })
         }
         WebSshArgs::Report { target_label } => {
             check_label(&target_label)?;
@@ -456,6 +691,25 @@ mod tests {
             serde_json::from_value::<WebSshArgs>(json!({"action": "policy", "unknown": "sample"}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn execute_arguments_cannot_override_the_checked_command() {
+        let mut args = json!({
+            "action": "execute",
+            "check_id": Uuid::new_v4(),
+            "session": "test-session",
+            "tab_id": 1,
+            "expected_origin": "https://bastion.example",
+            "expected_prompt": "$",
+            "expected_hostname": "test-host",
+        });
+        assert!(matches!(
+            serde_json::from_value::<WebSshArgs>(args.clone()),
+            Ok(WebSshArgs::Execute(_))
+        ));
+        args["command"] = json!("different command");
+        assert!(serde_json::from_value::<WebSshArgs>(args).is_err());
     }
 
     fn validate(dir: &Path, command: &str, label: &str) -> Result<Value, CliError> {
@@ -554,6 +808,57 @@ mod tests {
         );
         let audit = fs::read_to_string(dir.join("operations.jsonl")).unwrap();
         assert_eq!(audit.lines().count(), 3);
+    }
+
+    #[test]
+    fn browser_claim_is_one_shot_and_preserves_unknown_until_it_is_finished() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let receipt = validate(dir, "hostname", "server-a").unwrap();
+        let check_id = receipt["check_id"].as_str().unwrap();
+        assert!(finish_browser_at(dir, check_id, BrowserEvidence::Completed).is_err());
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| claim_browser_at(dir, check_id));
+            let second = scope.spawn(|| claim_browser_at(dir, check_id));
+            let results = [first.join().unwrap(), second.join().unwrap()];
+            let commands: Vec<_> = results.into_iter().filter_map(Result::ok).collect();
+            assert_eq!(commands, ["hostname"]);
+        });
+        let pending = report_for(dir, "server-a");
+        assert_eq!(
+            pending["checks"][0]["dispatch_status"],
+            "dispatch_unconfirmed"
+        );
+        assert_eq!(pending["checks"][0]["outcome"], "unconfirmed");
+        assert!(record(dir, &receipt, Outcome::ObservedSuccess).is_err());
+        finish_browser_at(dir, check_id, BrowserEvidence::HostnameMismatch).unwrap();
+        finish_browser_at(dir, check_id, BrowserEvidence::HostnameMismatch).unwrap();
+        assert!(finish_browser_at(dir, check_id, BrowserEvidence::HostnameMatched).is_err());
+        assert!(claim_browser_at(dir, check_id).is_err());
+        let finished = report_for(dir, "server-a");
+        assert_eq!(finished["checks"][0]["dispatch_status"], "completed");
+        assert_eq!(finished["checks"][0]["outcome"], "observed_failure");
+        assert_eq!(
+            finished["checks"][0]["evidence_source"],
+            "browser_observation"
+        );
+        assert_eq!(
+            finished["checks"][0]["browser_evidence"],
+            "hostname_mismatch"
+        );
+        let audit = fs::read_to_string(dir.join("operations.jsonl")).unwrap();
+        assert_eq!(audit.lines().count(), 3);
+    }
+
+    #[test]
+    fn browser_finish_fits_in_the_outcome_reserve() {
+        let event = Event::BrowserFinish {
+            check_id: Uuid::new_v4(),
+            finished_at: now().unwrap(),
+            evidence: BrowserEvidence::SubmittedUnconfirmed,
+        };
+        let bytes = serde_json::to_vec(&event).unwrap().len() + 1;
+        assert!(bytes <= OUTCOME_RESERVE_BYTES);
     }
 
     #[test]

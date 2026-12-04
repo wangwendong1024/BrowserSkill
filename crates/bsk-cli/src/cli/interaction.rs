@@ -596,6 +596,7 @@ pub fn dispatch_press(
     let params = PressParams {
         session_id: args.session.clone().unwrap_or_default(),
         key: args.key.clone(),
+        require_borrowed_focus: false,
         modifiers: if modifiers.is_empty() {
             None
         } else {

@@ -124,6 +124,10 @@
         "null"
       ]
     },
+    "require_borrowed_focus": {
+      "description": "Require a local borrowed tab under target control and recheck the\npinned recipient before both the keydown and a separate printable char.",
+      "type": "boolean"
+    },
     "selector": {
       "type": [
         "string",

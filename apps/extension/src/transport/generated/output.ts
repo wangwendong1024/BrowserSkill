@@ -4234,6 +4234,11 @@ export interface PressParams {
    * Optional target to focus before dispatching the key.
    */
   ref?: string;
+  /**
+   * Require a local borrowed tab under target control and recheck the
+   * pinned recipient before both the keydown and a separate printable char.
+   */
+  require_borrowed_focus?: boolean;
   selector?: string;
   session_id: string;
   tab_id?: number;

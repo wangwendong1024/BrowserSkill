@@ -39,6 +39,11 @@ extension and wait for reconnection. Each connected browser profile is checked i
 The Agent Skill (`crates/bsk-cli/skill/`) supplies workflow instructions rather than runtime
 capability; reload the skill or start a new conversation after updating `bsk`.
 
+Web SSH execution requires both the updated daemon and extension. Its keypresses
+set `tool.press.require_borrowed_focus` to request verified focus on a local
+borrowed tab. Older peers reject the additional field before keyboard input.
+Ordinary keypresses omit the field and retain their existing wire contract.
+
 ## Where maintainers change the contract
 
 `crates/bsk-protocol` is the single source of truth (SSOT) for wire methods, dispatch

@@ -1516,6 +1516,18 @@ export class ToolDispatcher {
         ? rawSessionId
         : undefined;
     const sessionCdp = this.cdpForSession(sessionId);
+    if (
+      req.method === "tool.press" &&
+      "require_borrowed_focus" in req.params &&
+      req.params.require_borrowed_focus === true &&
+      (!this.cooperation || !sessionCdp)
+    ) {
+      return Promise.resolve({
+        code: "unsupported",
+        message: "Borrowed terminal input requires active browser cooperation",
+        data: { effect_state: "none" },
+      });
+    }
     const run = (cdp = sessionCdp, operationSignal = signal, completionSignal = operationSignal) =>
       this.invokeTool(req, operationSignal, onInputSent, cdp, completionSignal);
     // Modal control uses cached authority checks, without blocked renderer preparation.

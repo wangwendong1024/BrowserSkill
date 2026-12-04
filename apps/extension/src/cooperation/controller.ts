@@ -1770,6 +1770,7 @@ export class CooperationController implements ControlAuthority {
           probe_hover?: boolean;
           ref?: string;
           selector?: string;
+          require_borrowed_focus?: boolean;
           depends_on?: string[];
           unverified?: unknown;
           source?: DragTarget;
@@ -1977,6 +1978,20 @@ export class CooperationController implements ControlAuthority {
     );
     if (isRpcError(target)) return target;
     req.params = { ...params, tab_id: target.tabId };
+    const borrowedPress = req.method === "tool.press" && params.require_borrowed_focus === true;
+    if (
+      borrowedPress &&
+      (!targetPolicy ||
+        !params.context_id ||
+        (!params.ref && !params.selector) ||
+        !session.borrowedTabs.has(target.tabId) ||
+        session.remote ||
+        session.incognito)
+    ) {
+      return failure(
+        "Borrowed terminal input requires a local borrowed tab and a targeted context",
+      );
+    }
     if (!isAgentControlledTab(session, target.tabId)) {
       if (read) return invoke(guardedRunner(cdp));
       return failure("Actions require an owned task tab; borrow user tabs explicitly");
@@ -2812,7 +2827,15 @@ export class CooperationController implements ControlAuthority {
               state.target = { x: input.x!, y: input.y!, expires: this.now() + 650 };
               this.changed(state);
             }
-            if (!nativeInputStarted) {
+            // A printable press sends char separately from rawKeyDown. A
+            // keydown handler can move focus in between, including in a
+            // microtask. Keep the character bound to the same verified node.
+            if (borrowedPress && (input?.type === "keydown" || input?.type === "keypress")) {
+              if (!session.borrowedTabs.has(target.tabId)) {
+                throw new Error("The terminal tab is no longer borrowed");
+              }
+              await verifyDecision(true);
+            } else if (!nativeInputStarted) {
               if (!targeted) {
                 await verifyDecision(false);
               } else if (req.method === "tool.press" && input?.type === "keydown") {

@@ -348,7 +348,7 @@ bsk update --yes
 | 连接服务器上的 Agent | [远程浏览器连接](docs/remote-extension-connection.md) |
 | 在沙盒中使用 | [沙盒环境配置](docs/sandboxed-agents.md) |
 | 回看任务操作元数据 | [操作审计](docs/operation-audit.md) |
-| 在已授权的 Web SSH 标签页检查服务器 | [Web SSH 堡垒机运维](docs/webssh-bastion.zh-CN.md) |
+| 在已授权的 Web SSH 标签页执行并核验只读诊断 | [Web SSH 堡垒机运维](docs/webssh-bastion.zh-CN.md) |
 | 接入 DeepSeek Harness | [DSH 插件](packages/dsh-plugin-browserskill/README.md) |
 | 通过 MCP 接入 | [MCP 服务](docs/mcp.md) |
 | 了解项目实现 | [架构](docs/architecture.md) · [协议](crates/bsk-protocol/README.md) |
