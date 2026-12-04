@@ -11,6 +11,7 @@ import { STORAGE_KEYS } from "./instance-id";
 export function watchDaemonConnection(
   onChange: (url: string, remote: RemoteEndpoint | null) => void,
   onError: () => void = () => console.error("[connection] invalid connection preference"),
+  onModeSelected?: (mode: "local" | "remote") => void,
 ) {
   let disposed = false;
   let revision = 0;
@@ -44,12 +45,17 @@ export function watchDaemonConnection(
     }
   };
   const changed = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
+    const mode = changes[REMOTE_CONNECTION_MODE];
     if (
       area === "local" &&
-      (changes[STORAGE_KEYS.DAEMON_PORT] ||
-        changes[REMOTE_CONNECTION_REVISION] ||
-        changes[REMOTE_CONNECTION_MODE])
+      (changes[STORAGE_KEYS.DAEMON_PORT] || changes[REMOTE_CONNECTION_REVISION] || mode)
     ) {
+      // Stop dialing the old route while the new selection is being read.
+      // Credential rotation does not select a different mode.
+      const selected = mode?.newValue;
+      if ((selected === "local" || selected === "remote") && mode?.oldValue !== selected) {
+        onModeSelected?.(selected);
+      }
       // Invalid writes are not supported; do not redirect the active connection to localhost.
       void read();
     }

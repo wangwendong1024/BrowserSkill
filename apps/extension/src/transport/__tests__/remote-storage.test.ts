@@ -86,6 +86,19 @@ it("a missing credential in explicit remote mode is an error", async () => {
   await expect(storage.readRemoteConnection()).rejects.toThrow("authorization is missing");
 });
 
+it("a legacy revision with an absent credential does not silently select local mode", async () => {
+  availableDatabase();
+  values[storage.REMOTE_CONNECTION_REVISION] = "old-revision";
+  await expect(storage.readRemoteConnection()).rejects.toThrow("authorization is missing");
+});
+
+it("preserves an explicitly cleared legacy endpoint as local mode", async () => {
+  availableDatabase();
+  values[storage.REMOTE_CONNECTION_REVISION] = "old-revision";
+  databaseValue = null;
+  expect(await storage.readRemoteConnection()).toBeNull();
+});
+
 it("a failed pairing write leaves the selected local connection intact", async () => {
   values[storage.REMOTE_CONNECTION_MODE] = "local";
   await expect(storage.writeRemoteConnection(endpoint)).rejects.toThrow("storage unavailable");

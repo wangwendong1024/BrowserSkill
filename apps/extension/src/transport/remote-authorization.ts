@@ -17,6 +17,20 @@ class AuthorizationRejected extends Error {}
 const RENEWAL_RETRY_MS = 60_000;
 const AUTHORIZATION_ALARM = "bsk-remote-authorization";
 
+function renewalTime(endpoint: RemoteEndpoint | null): number | undefined {
+  if (!endpoint?.deviceId || !endpoint.renewAfter || endpoint.renewalFailure === "rejected")
+    return undefined;
+  // A pending rotation may have succeeded before a lost response. Retry that
+  // candidate after the old local expiry, but never start a fresh expired grant.
+  if (endpoint.pendingToken) {
+    return endpoint.renewalAttemptAt
+      ? Date.parse(endpoint.renewalAttemptAt) + RENEWAL_RETRY_MS
+      : Date.now();
+  }
+  if (endpoint.expiresAt && Date.now() >= Date.parse(endpoint.expiresAt)) return undefined;
+  return Date.parse(endpoint.renewAfter);
+}
+
 function newToken(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   return btoa(String.fromCharCode(...bytes))
@@ -113,21 +127,8 @@ export async function renewRemoteAuthorization(): Promise<void> {
 }
 async function renewRemote(): Promise<void> {
   const endpoint = await readRemoteConnection();
-  if (
-    !endpoint?.deviceId ||
-    !endpoint.renewAfter ||
-    (!endpoint.pendingToken && Date.now() < Date.parse(endpoint.renewAfter))
-  )
-    return;
-  // A pending rotation may already have succeeded remotely. Retry that exact
-  // candidate even after the old local expiry, but never start a new expired grant.
-  if (!endpoint.pendingToken && endpoint.expiresAt && Date.now() >= Date.parse(endpoint.expiresAt))
-    return;
-  if (
-    endpoint.renewalAttemptAt &&
-    Date.now() < Date.parse(endpoint.renewalAttemptAt) + RENEWAL_RETRY_MS
-  )
-    return;
+  const when = renewalTime(endpoint);
+  if (!endpoint || when === undefined || when > Date.now()) return;
   const nextToken = endpoint.pendingToken ?? newToken();
   const pending = {
     ...endpoint,
@@ -187,6 +188,33 @@ export function watchRemoteAuthorization(options: { onAuthorized?: () => void } 
   let disposed = false;
   let running: Promise<void> | undefined;
   let dirty = false;
+  const schedule = async () => {
+    let when: number | undefined;
+    try {
+      when = renewalTime(await readRemoteConnection());
+      if (when !== undefined && when <= Date.now() && !disposed) {
+        try {
+          await renewRemoteAuthorization();
+        } catch {
+          // Renewal records a retry candidate or definitive rejection before throwing.
+        }
+        when = renewalTime(await readRemoteConnection());
+      }
+    } catch {
+      // A transient settings read must not lose a renewal that was already due.
+      when = Date.now() + RENEWAL_RETRY_MS;
+    }
+    if (disposed) return;
+    if (when === undefined) {
+      await chrome.alarms.clear(AUTHORIZATION_ALARM);
+      return;
+    }
+    if (when <= Date.now()) when = Date.now() + RENEWAL_RETRY_MS;
+    const alarm = await chrome.alarms.get(AUTHORIZATION_ALARM);
+    if (!disposed && (alarm?.scheduledTime !== when || alarm.periodInMinutes !== undefined)) {
+      await chrome.alarms.create(AUTHORIZATION_ALARM, { when });
+    }
+  };
   const run = () => {
     dirty = true;
     if (running || disposed) return;
@@ -194,18 +222,9 @@ export function watchRemoteAuthorization(options: { onAuthorized?: () => void } 
       while (dirty && !disposed) {
         dirty = false;
         try {
-          const endpoint = await readRemoteConnection();
-          if (disposed) return;
-          if (!endpoint) {
-            await chrome.alarms.clear(AUTHORIZATION_ALARM);
-          } else {
-            if (!(await chrome.alarms.get(AUTHORIZATION_ALARM)))
-              await chrome.alarms.create(AUTHORIZATION_ALARM, { periodInMinutes: 1 });
-            await renewRemoteAuthorization();
-          }
+          await schedule();
         } catch {
-          // Renewal failures are persisted without secrets for the popup.
-          // Storage failures stay fail-closed and are reported by its reader.
+          // Chrome may be shutting down. Startup reconstructs the alarm from the grant.
         }
       }
     })().finally(() => {

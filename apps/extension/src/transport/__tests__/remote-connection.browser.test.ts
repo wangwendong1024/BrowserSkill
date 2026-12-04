@@ -50,6 +50,17 @@ type Send = <T = Record<string, unknown>>(
   params?: object,
   sessionId?: string,
 ) => Promise<T>;
+
+async function evaluateChrome<T>(send: Send, sessionId: string, expression: string): Promise<T> {
+  const value = await send<{ result: { value: T }; exceptionDetails?: object }>(
+    "Runtime.evaluate",
+    { expression, awaitPromise: true, returnByValue: true },
+    sessionId,
+  );
+  if (value.exceptionDetails) throw new Error(JSON.stringify(value.exceptionDetails));
+  return value.result.value;
+}
+
 async function poll<T>(read: () => Promise<T | false | undefined>, timeout = 20_000): Promise<T> {
   const end = Date.now() + timeout;
   while (Date.now() < end) {
@@ -64,7 +75,7 @@ async function poll<T>(read: () => Promise<T | false | undefined>, timeout = 20_
   throw new Error("Remote browser condition timed out");
 }
 describe.skipIf(!process.env.BSK_TEST_CHROME)("standalone remote browser", () => {
-  it("pairs over WSS, guards Web SSH input, preserves windows and revokes access", async () => {
+  it("pairs once over WSS, reconnects after restarts, guards Web SSH input and revokes access", async () => {
     const hostname = (await runExecFile("hostname", [])).stdout.trim();
     expect(hostname).toMatch(/^[a-z0-9][a-z0-9._-]*$/i);
     const prompt = `ops@${hostname}:~$`;
@@ -140,36 +151,44 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("standalone remote browser", () =>
       if (code !== 0) throw new Error(`CLI failed: ${stderr || stdout}`);
       return stdout.trim();
     };
-    const daemon = spawn(
-      cli,
-      [
-        "daemon",
-        "start",
-        "--mode",
-        "server",
-        "--listen",
-        "127.0.0.1",
-        "--port",
-        String(port),
-        "--public-url",
-        `wss://127.0.0.1:${port}/extension`,
-        "--tls-cert",
-        certPath,
-        "--tls-key",
-        path.join(tls, "key.pem"),
-      ],
-      { env, stdio: "ignore" },
-    );
+    const startDaemon = () =>
+      spawn(
+        cli,
+        [
+          "daemon",
+          "start",
+          "--mode",
+          "server",
+          "--listen",
+          "127.0.0.1",
+          "--port",
+          String(port),
+          "--public-url",
+          `wss://127.0.0.1:${port}/extension`,
+          "--tls-cert",
+          certPath,
+          "--tls-key",
+          path.join(tls, "key.pem"),
+        ],
+        { env, stdio: "ignore" },
+      );
+    let daemon = startDaemon();
     try {
-      const info = await poll(async () => {
-        try {
-          return JSON.parse(await readFile(path.join(directory, "daemon.json"), "utf8")) as {
-            sock_path: string;
-          };
-        } catch {
-          return false;
-        }
-      });
+      const daemonInfo = () =>
+        poll(async () => {
+          try {
+            const info = JSON.parse(
+              await readFile(path.join(directory, "daemon.json"), "utf8"),
+            ) as {
+              pid: number;
+              sock_path: string;
+            };
+            return info.pid === daemon.pid ? info : false;
+          } catch {
+            return false;
+          }
+        });
+      let info = await daemonInfo();
       const rpc = (method: string, params: object = {}) =>
         new Promise<Record<string, any>>((resolve, reject) => {
           const socket = createConnection(info.sock_path);
@@ -188,6 +207,7 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("standalone remote browser", () =>
             else resolve(reply.result);
           });
         });
+      expect(await rpc("local_auth.devices")).toEqual([]);
       const pairing = await command(["daemon", "pair"]);
       expect(new URL(pairing).protocol).toBe("wss:");
       const { attachPairingBackground } = await import(
@@ -207,18 +227,28 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("standalone remote browser", () =>
       );
       const extensionPath = path.resolve("dist/chrome-mv3");
       const chromePath = process.env.BSK_TEST_CHROME ?? "";
-      await withChrome(
-        {
-          executable: process.env.BSK_TEST_CHROME,
-          deviceScale: 1,
-          zoom: 1,
-          extensionPath,
-          extensionViaCdp:
-            process.env.BSK_TEST_LOAD_CDP === "1" ||
-            (chromePath.includes("Google Chrome") && !chromePath.includes("Chrome for Testing")),
-          // Only this isolated test browser accepts the checked-in TLS fixture's public key.
-          extraArgs: [`--ignore-certificate-errors-spki-list=${certificatePin}`],
-        },
+      const chromeOptions = {
+        executable: process.env.BSK_TEST_CHROME,
+        deviceScale: 1,
+        zoom: 1,
+        extensionPath,
+        extensionViaCdp:
+          process.env.BSK_TEST_LOAD_CDP === "1" ||
+          (chromePath.includes("Google Chrome") && !chromePath.includes("Chrome for Testing")),
+        // Only this isolated test browser accepts the checked-in TLS fixture's public key.
+        extraArgs: [`--ignore-certificate-errors-spki-list=${certificatePin}`],
+        profilePath: path.join(directory, "chrome-profile"),
+      };
+      const readGrant =
+        "new Promise((resolve,reject)=>{const request=indexedDB.open('bsk-remote-authorization');request.onsuccess=()=>{const db=request.result;const get=db.transaction('connection').objectStore('connection').get('endpoint');get.onsuccess=()=>{db.close();resolve(get.result)};get.onerror=()=>reject(get.error)};request.onerror=()=>reject(request.error)})";
+      const connectedBrowser = () =>
+        poll(async () => {
+          const { browsers } = await rpc("system.status");
+          return browsers?.length === 1 && (browsers[0] as { instance_id: string });
+        });
+      const paired = await withChrome(
+        // Authorize in the first launch through the same popup as the user.
+        chromeOptions,
         async (send: Send) => {
           const { sessionId: workerSessionId, origin } = await attachPairingBackground(
             send,
@@ -238,33 +268,68 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("standalone remote browser", () =>
             targetId: popup.targetId,
             flatten: true,
           });
-          const evaluate = async <T>(expression: string, target = sessionId): Promise<T> => {
-            const value = await send<{ result: { value: T }; exceptionDetails?: object }>(
-              "Runtime.evaluate",
-              { expression, awaitPromise: true, returnByValue: true },
-              target,
-            );
-            if (value.exceptionDetails) throw new Error(JSON.stringify(value.exceptionDetails));
-            return value.result.value;
-          };
-          const workerEval = <T>(expression: string) => evaluate<T>(expression, workerSessionId);
+          const evaluate = <T>(expression: string) =>
+            evaluateChrome<T>(send, sessionId, expression);
           await poll(() => evaluate<boolean>("!!globalThis.chrome?.storage?.local"));
           const reply = await evaluate<{ error?: string }>(
             `chrome.runtime.sendMessage({kind:'bsk-remote-authorization',pairing:${JSON.stringify(pairing)}})`,
           );
           expect(reply.error).toBeUndefined();
           await evaluate("chrome.storage.local.set({bh_connection_enabled:true})");
-          await poll(async () => (await rpc("system.status")).browsers?.length > 0);
+          const browser = await connectedBrowser();
+          expect(browser.instance_id).toEqual(expect.any(String));
           const preferences = await evaluate<Record<string, unknown>>(
             "chrome.storage.local.get(null)",
           );
+          expect(preferences.bsk_connection_mode).toBe("remote");
+          expect(preferences.bsk_remote_connection_revision).toEqual(expect.any(String));
           expect(preferences.bsk_remote_endpoint).toBeUndefined();
           expect(JSON.stringify(preferences)).not.toContain(pairing.split("#")[1]);
-          const readGrant =
-            "new Promise((resolve,reject)=>{const request=indexedDB.open('bsk-remote-authorization');request.onsuccess=()=>{const db=request.result;const get=db.transaction('connection').objectStore('connection').get('endpoint');get.onsuccess=()=>{db.close();resolve(get.result)};get.onerror=()=>reject(get.error)};request.onerror=()=>reject(request.error)})";
           const grant = await evaluate<{ deviceId: string; token: string }>(readGrant);
           expect(grant.deviceId).toMatch(/^[a-f0-9]{32}$/);
           expect(JSON.stringify(preferences)).not.toContain(grant.token);
+          const devices = await rpc("local_auth.devices");
+          expect(devices).toMatchObject([{ device_id: grant.deviceId, kind: "remote" }]);
+          return {
+            origin,
+            instanceId: browser.instance_id,
+            revision: preferences.bsk_remote_connection_revision,
+            deviceId: grant.deviceId,
+          };
+        },
+      );
+
+      await command(["daemon", "stop"]);
+      if (daemon.exitCode === null && daemon.signalCode === null) await once(daemon, "exit");
+      daemon = startDaemon();
+      info = await daemonInfo();
+      expect((await rpc("system.status")).browsers).toEqual([]);
+
+      await withChrome(
+        // Reuse the profile written by the first launch, including its remote grant.
+        chromeOptions,
+        async (send: Send) => {
+          const { sessionId: workerSessionId, origin } = await attachPairingBackground(
+            send,
+            extensionPath,
+          );
+          expect(origin).toBe(paired.origin);
+          const evaluate = <T>(expression: string, target = workerSessionId) =>
+            evaluateChrome<T>(send, target, expression);
+          const workerEval = <T>(expression: string) => evaluate<T>(expression);
+          expect((await connectedBrowser()).instance_id).toBe(paired.instanceId);
+          expect(
+            await workerEval(
+              "chrome.storage.local.get(['bsk_connection_mode','bsk_remote_connection_revision'])",
+            ),
+          ).toEqual({
+            bsk_connection_mode: "remote",
+            bsk_remote_connection_revision: paired.revision,
+          });
+          const devices = await rpc("local_auth.devices");
+          expect(devices).toMatchObject([{ device_id: paired.deviceId, kind: "remote" }]);
+          const grant = await workerEval<{ deviceId: string }>(readGrant);
+          expect(grant.deviceId).toBe(paired.deviceId);
           const userUrl = `${pageUrl}?owner=webssh`;
           const user = await workerEval<{ id: number; tabs: { id: number }[] }>(
             `chrome.windows.create({url:${JSON.stringify(userUrl)},focused:false})`,
@@ -355,12 +420,12 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("standalone remote browser", () =>
               mcp.run("bsk_webssh", { action: "report", target_label: targetLabel });
             const terminalState = () =>
               workerEval(`chrome.scripting.executeScript({
-                target: {tabId: ${userTab}},
-                func: () => ({
-                  submissions: document.querySelector('.xterm').dataset.submits,
-                  rows: Array.from(document.querySelectorAll('.xterm-rows > div'), row => row.textContent),
-                }),
-              }).then(results => results[0]?.result)`);
+                  target: {tabId: ${userTab}},
+                  func: () => ({
+                    submissions: document.querySelector('.xterm').dataset.submits,
+                    rows: Array.from(document.querySelectorAll('.xterm-rows > div'), row => row.textContent),
+                  }),
+                }).then(results => results[0]?.result)`);
             // Changing the preference does not add proof to the old borrow.
             await setBorrowConfirmation(true);
             await waitForBorrowConfirmation(sessionId, "always");
@@ -394,11 +459,11 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("standalone remote browser", () =>
               const point = await poll(() =>
                 evaluate<{ x: number; y: number } | undefined>(
                   `(() => {
-                    const host = document.querySelector('browser-skill-overlay');
-                    const button = host?.shadowRoot?.querySelector('[data-slot="borrow-confirmation-allow-button"]');
-                    const box = button?.getBoundingClientRect();
-                    if (box?.width && box.height) return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
-                  })()`,
+                      const host = document.querySelector('browser-skill-overlay');
+                      const button = host?.shadowRoot?.querySelector('[data-slot="borrow-confirmation-allow-button"]');
+                      const box = button?.getBoundingClientRect();
+                      if (box?.width && box.height) return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+                    })()`,
                   approvalSession,
                 ),
               );
@@ -488,5 +553,5 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("standalone remote browser", () =>
       await new Promise<void>((r) => page.close(() => r()));
       await rm(directory, { recursive: true, force: true });
     }
-  }, 90_000);
+  }, 120_000);
 });

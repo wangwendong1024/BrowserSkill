@@ -87,6 +87,44 @@ it("an explicit local selection can recover startup after a failed remote read",
   watch.dispose();
 });
 
+it.each([
+  "local",
+  "remote",
+] as const)("reports a saved switch to %s before its lookup settles", async (mode) => {
+  const local = "ws://127.0.0.1:1234";
+  const remote = { url: "wss://example.com/bsk", token: "a".repeat(43) };
+  const oldMode = mode === "local" ? "remote" : "local";
+  const previous = oldMode === "remote" ? remote : null;
+  const next = mode === "remote" ? remote : null;
+  vi.mocked(readRemoteConnection).mockResolvedValueOnce(previous);
+  const callback = vi.fn();
+  const error = vi.fn();
+  const modeSelected = vi.fn();
+  const watch = watchDaemonConnection(callback, error, modeSelected);
+  await watch.ready;
+  expect(callback).toHaveBeenCalledExactlyOnceWith(previous?.url ?? local, previous);
+
+  let rejectCredential!: (error: Error) => void;
+  vi.mocked(readRemoteConnection).mockImplementationOnce(
+    () =>
+      new Promise((_, reject) => {
+        rejectCredential = reject;
+        expect(modeSelected).toHaveBeenCalledExactlyOnceWith(mode);
+      }),
+  );
+  changed({ mode: { oldValue: oldMode, newValue: mode } }, "local");
+  expect(modeSelected).toHaveBeenCalledExactlyOnceWith(mode);
+  rejectCredential(new Error("authorization unavailable"));
+  await vi.waitFor(() => expect(error).toHaveBeenCalledOnce());
+  expect(callback).toHaveBeenCalledTimes(1);
+
+  vi.mocked(readRemoteConnection).mockResolvedValueOnce(next);
+  changed({ revision: {}, mode: { oldValue: mode, newValue: mode } }, "local");
+  await vi.waitFor(() => expect(callback).toHaveBeenLastCalledWith(next?.url ?? local, next));
+  expect(modeSelected).toHaveBeenCalledOnce();
+  watch.dispose();
+});
+
 it.each([true, false])("recovers failed startup while preserving enabled=%s", async (enabled) => {
   vi.useFakeTimers();
   vi.mocked(readRemoteConnection).mockRejectedValue(new Error("invalid storage"));

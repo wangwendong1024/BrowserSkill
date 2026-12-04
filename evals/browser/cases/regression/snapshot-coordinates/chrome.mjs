@@ -19,22 +19,26 @@ export async function withChrome(
     onEvent,
     extraArgs = [],
     localState,
+    profilePath,
   },
   run,
 ) {
-  const profile = await mkdtemp(join(tmpdir(), "bsk-snapshot-coordinates-"));
+  const profile = profilePath ?? (await mkdtemp(join(tmpdir(), "bsk-snapshot-coordinates-")));
   let chrome;
   let socket;
   const pending = new Map();
   try {
     if (localState) await writeFile(join(profile, "Local State"), JSON.stringify(localState));
-    await mkdir(join(profile, "Default"));
+    await mkdir(join(profile, "Default"), { recursive: true });
     await writeFile(
       join(profile, "Default", "Preferences"),
       JSON.stringify({
         partition: { default_zoom_level: { x: Math.log(zoom) / Math.log(1.2) } },
       }),
-    );
+      { flag: "wx" },
+    ).catch((error) => {
+      if (error.code !== "EEXIST") throw error;
+    });
     chrome = spawn(
       executable,
       [
@@ -121,23 +125,34 @@ export async function withChrome(
         pending.set(id, { resolve, reject, timeout });
         socket.send(JSON.stringify({ id, method, params, sessionId }));
       });
+    // The debugging load is browser-process scoped, like the launch flag.
     if (extensionPath && extensionViaCdp)
       await send("Extensions.loadUnpacked", { path: extensionPath });
-    await run(send, { profile });
+    return await run(send, { profile });
   } finally {
     for (const request of pending.values()) {
       clearTimeout(request.timeout);
       request.reject(new Error("regression browser closed"));
     }
-    socket?.close();
-    if (chrome && chrome.exitCode === null && chrome.signalCode === null) {
-      const exited = once(chrome, "exit");
-      const timeout = setTimeout(() => chrome.kill("SIGKILL"), 5_000);
-      chrome.kill();
-      await exited;
-      clearTimeout(timeout);
+    try {
+      if (chrome && chrome.exitCode === null && chrome.signalCode === null) {
+        const exited = once(chrome, "exit");
+        const timeout = setTimeout(() => chrome.kill("SIGKILL"), 5_000);
+        const preserveProfile = profilePath && socket?.readyState === WebSocket.OPEN;
+        try {
+          // Chrome must flush IndexedDB and extension preferences before a relaunch.
+          if (preserveProfile) socket.send(JSON.stringify({ id: 0, method: "Browser.close" }));
+          else chrome.kill();
+          const [code] = await exited;
+          if (preserveProfile && code !== 0) throw new Error("Chrome did not close cleanly");
+        } finally {
+          clearTimeout(timeout);
+        }
+      }
+    } finally {
+      socket?.close();
+      if (!profilePath)
+        await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
-    // Chrome children may finish writing their profile just after the parent exits.
-    await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }

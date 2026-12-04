@@ -330,6 +330,11 @@ export default defineBackground(() => {
         void controller.reconfigureTransport("unavailable", () => {});
       }
     },
+    (mode) => {
+      if (!requestedConnection || requestedConnection.remote === (mode === "remote")) return;
+      connectionPreferenceValid = false;
+      void controller.reconfigureTransport("unavailable", () => {});
+    },
   );
   let preferenceWrites = Promise.resolve();
 

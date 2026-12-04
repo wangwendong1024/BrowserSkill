@@ -28,6 +28,12 @@ grant. You can switch back before the displayed expiry without a new link; an
 expired grant requires pairing again. The same input recognizes local and remote
 links automatically.
 
+A successful pairing is saved in the current Chrome profile. The extension
+reconnects to the same configured WSS endpoint after a Chrome or daemon restart.
+Keep the extension ID, Chrome profile and server `BSK_HOME` across upgrades.
+For an unpacked extension without a manifest key, replace the files in its
+existing installation directory and reload that extension in Chrome.
+
 ## Standalone server
 
 Run the Agent, CLI and daemon under the same OS user on the server. Automation commands continue to use the existing local IPC socket; the public listener accepts only authenticated extension connections and credential exchanges.
@@ -78,7 +84,17 @@ Browser connections use separate capacity from pairing and renewal requests. A n
 
 Authorization exchanges return HTTP 429 with `Retry-After` when rate-limited. The server retains at most 1024 peer counters; additional peers share a bounded overflow allowance instead of evicting existing counters. A global budget of 16 times the configured per-peer rate limits total exchange requests. These limits bound work, but do not guarantee availability during a sustained distributed attack.
 
-The extension checks for renewal on startup and periodically while a remote connection is selected. Local mode has no renewal alarm. The popup shows the authorization expiry and reports renewal failures or a need to pair again. Temporary failures preserve the current credential and retry no more than once per minute. If it remains offline past expiration, create a new pairing link. A renewal rotates the credential; its pending replacement is persisted before the request so a lost response can be retried after a service-worker or server restart, even if the old locally recorded expiry has passed. The popup distinguishes that unconfirmed renewal from a known expired grant. Changing lifetime flags affects subsequent exchanges, not grants already issued.
+~~The extension checks for renewal on startup and periodically while a remote connection is selected.~~
+On startup, the extension checks the saved renewal deadline. When it is in the
+future, the extension sets a one-time alarm for that deadline. Local mode has
+no renewal alarm. The popup shows expiry and renewal failures. Temporary
+failures retain the current credential and schedule a retry at least one
+minute after the previous attempt. Definitive rejections stop renewal. If an
+offline device misses expiry, it needs a new pairing link. A renewal persists
+its replacement credential before sending the request so a lost response can
+be retried after a service-worker or server restart, including after the old
+local expiry. The popup distinguishes unconfirmed renewal from known expiry.
+Lifetime flags apply to subsequent exchanges.
 
 ## TLS reverse proxy
 
@@ -227,6 +243,10 @@ Disconnecting cancels task work, returns borrowed tabs and closes task-created t
 Remote upload and download are unsupported in this version and return the `unsupported` error. Existing local file transfer behavior is unchanged. Screenshots and other existing RPC content results remain supported. There is no background task tab group or alternative window model.
 
 Device credentials live in extension-origin IndexedDB; ordinary extension settings contain only the selected connection mode and a non-secret revision. Fresh local profiles and explicitly selected local mode do not read that credential database. If remote storage fails, the popup reports the error and the extension does not fall back automatically. Explicitly selecting the local connection can recover startup even when the credential database is unavailable. Legacy remote settings still migrate before ordinary settings access is restored. The standalone server persists hashed credentials with private file permissions and atomic writes. Treat the whole browser profile and `BSK_HOME` as trusted local data. Protect TLS private keys separately.
+
+A saved mode change immediately blocks new connection attempts on the prior
+route while the new selection loads. A legacy remote revision with no stored
+record requires a valid pairing or an explicit local selection.
 
 ## Validation
 

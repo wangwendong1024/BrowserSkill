@@ -36,9 +36,13 @@ export async function readRemoteConnection(): Promise<RemoteEndpoint | null> {
   if (mode === "local" || (mode === undefined && values[REMOTE_CONNECTION_REVISION] === undefined))
     return null;
   if (mode !== undefined && mode !== "remote") throw new Error("Invalid connection mode");
-  const endpoint = readRemoteEndpoint(await storedEndpoint());
-  if (mode === "remote" && !endpoint) throw new Error("Remote authorization is missing");
-  return endpoint;
+  const saved = await storedEndpoint();
+  // Pre-mode versions wrote null when the user explicitly selected local.
+  // No record at all after a revision is evidence of incomplete storage.
+  if (saved === undefined || (mode === "remote" && saved === null)) {
+    throw new Error("Remote authorization is missing");
+  }
+  return readRemoteEndpoint(saved);
 }
 
 export async function writeRemoteConnection(endpoint: RemoteEndpoint | null): Promise<void> {

@@ -127,6 +127,9 @@ describe("durable remote authorization", () => {
     expect(stored.renewalFailure).toBe("rejected");
     expect(stored.token).toBe(endpoint.token);
     expect(stored.pendingToken).toHaveLength(43);
+    vi.mocked(Date.now).mockReturnValue(Date.now() + 60_000);
+    await renewRemoteAuthorization();
+    expect(fetch).toHaveBeenCalledOnce();
   });
   it("does not start a fresh rotation for an expired authorization", async () => {
     values[REMOTE_ENDPOINT_KEY] = { ...endpoint, expiresAt: "2020-01-01T00:00:00Z" };
@@ -170,11 +173,67 @@ it("only schedules renewal alarms while a remote connection is selected", async 
   values[REMOTE_ENDPOINT_KEY] = { ...endpoint, renewAfter: "2099-01-01T00:00:00Z" };
   changes({ revision: {} }, "local");
   await vi.waitFor(() => expect(chrome.alarms.create).toHaveBeenCalledOnce());
+  expect(chrome.alarms.create).toHaveBeenCalledWith("bsk-remote-authorization", {
+    when: Date.parse("2099-01-01T00:00:00Z"),
+  });
   expect(fetch).not.toHaveBeenCalled();
   values[REMOTE_ENDPOINT_KEY] = null;
   changes({ revision: {} }, "local");
   await vi.waitFor(() => expect(chrome.alarms.clear).toHaveBeenCalledTimes(2));
   watcher.dispose();
+});
+
+it("restores a renewal deadline on restart and replaces a legacy polling alarm", async () => {
+  const when = Date.parse("2098-01-01T00:00:00Z");
+  values[REMOTE_ENDPOINT_KEY] = { ...endpoint, renewAfter: new Date(when).toISOString() };
+  vi.mocked(chrome.alarms.get).mockResolvedValueOnce({
+    name: "bsk-remote-authorization",
+    scheduledTime: when,
+    periodInMinutes: 1,
+  });
+  const watcher = watchRemoteAuthorization();
+  await vi.waitFor(() =>
+    expect(chrome.alarms.create).toHaveBeenCalledWith("bsk-remote-authorization", { when }),
+  );
+  watcher.dispose();
+
+  vi.mocked(chrome.alarms.create).mockClear();
+  const restarted = watchRemoteAuthorization();
+  try {
+    await vi.waitFor(() =>
+      expect(chrome.alarms.create).toHaveBeenCalledWith("bsk-remote-authorization", { when }),
+    );
+    expect(fetch).not.toHaveBeenCalled();
+  } finally {
+    restarted.dispose();
+  }
+});
+
+it("retries an overdue renewal once the temporary failure deadline arrives", async () => {
+  vi.mocked(fetch).mockRejectedValueOnce(new Error("offline"));
+  const retryAt = Date.now() + 60_000;
+  const watcher = watchRemoteAuthorization();
+  try {
+    await vi.waitFor(() =>
+      expect(chrome.alarms.create).toHaveBeenCalledWith("bsk-remote-authorization", {
+        when: retryAt,
+      }),
+    );
+    const alarm = vi.mocked(chrome.alarms.onAlarm.addListener).mock.calls[0][0];
+    vi.mocked(Date.now).mockReturnValue(retryAt);
+    alarm({ name: "bsk-remote-authorization", scheduledTime: retryAt });
+    await vi.waitFor(() =>
+      expect(chrome.alarms.create).toHaveBeenLastCalledWith("bsk-remote-authorization", {
+        when: Date.parse("2099-01-01T00:00:00Z"),
+      }),
+    );
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String(vi.mocked(fetch).mock.calls[1][1]?.body)).next_token).toBe(
+      JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body)).next_token,
+    );
+  } finally {
+    watcher.dispose();
+  }
 });
 
 it("L20: a renewal failure cannot switch a newly paired local connection back to remote", async () => {
